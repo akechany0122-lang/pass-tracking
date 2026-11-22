@@ -3,7 +3,6 @@
     --ink: #000;
     --paper: #fff;
     --rule: 3px;
-    --display: 'Archivo', 'Helvetica Neue', Arial, sans-serif;
     --mono: 'IBM Plex Mono', ui-monospace, Menlo, monospace;
 }
 
@@ -30,7 +29,7 @@ canvas {
     left: 50%;
     display: block;
     background: var(--paper);
-    /* 左右反転は描画側（調整パネルの「左右反転」）で行う */
+    /* 左右反転は描画側で行う */
     transform: translate(-50%, -50%);
 }
 
@@ -43,21 +42,24 @@ canvas {
 }
 
 button,
-select {
+select,
+input {
     font: inherit;
     color: inherit;
     border-radius: 0;
 }
 
-/* ---------------------------------------------------------------- はじめの画面 */
+/* ---------------------------------------------------------------- 開始ボタンだけの画面 */
 
 #intro {
     position: fixed;
     inset: 0;
     z-index: 20;
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 20px;
     padding: 16px;
     background: var(--paper);
     transition: opacity 0.4s ease;
@@ -68,46 +70,16 @@ body.running #intro {
     pointer-events: none;
 }
 
-.intro-inner {
-    width: min(720px, 100%);
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-}
-
-.mark {
-    width: 140px;
-    height: auto;
-    margin-bottom: 28px;
-    overflow: visible;
-}
-
-h1 {
-    font-family: var(--display);
-    font-weight: 800;
-    font-stretch: 125%;
-    font-size: clamp(34px, 7.4vw, 76px);
-    line-height: 0.95;
-    letter-spacing: -0.01em;
-}
-
-.sub {
-    margin-top: 14px;
-    font-size: 13px;
-    letter-spacing: 0.3em;
-}
-
 .start {
-    margin-top: 56px;
-    min-width: 220px;
-    padding: 18px 28px;
+    width: 200px;
+    padding: 20px 0;
     border: var(--rule) solid var(--ink);
     background: var(--ink);
     color: var(--paper);
     font-weight: 500;
-    font-size: 15px;
-    letter-spacing: 0.4em;
-    text-align: left;
+    font-size: 14px;
+    letter-spacing: 0.5em;
+    text-indent: 0.5em;
     cursor: pointer;
     transition: background 0.15s, color 0.15s;
 }
@@ -130,46 +102,131 @@ h1 {
     }
 }
 
-.camera {
-    margin-top: 28px;
-    width: min(440px, 100%);
+.note {
+    max-width: 420px;
+    font-size: 12px;
+    line-height: 1.7;
+    text-align: center;
+}
+
+/* ---------------------------------------------------------------- 三点ボタン */
+
+.menu-btn {
+    position: fixed;
+    top: 16px;
+    right: 16px;
+    z-index: 40;
+    width: 44px;
+    height: 44px;
+    display: grid;
+    place-items: center;
+    border: var(--rule) solid var(--ink);
+    background: var(--paper);
+    cursor: pointer;
+    transition: opacity 0.25s ease, background 0.15s;
+}
+
+.menu-btn svg {
+    width: 4px;
+    height: 18px;
+    fill: var(--ink);
+}
+
+.menu-btn:hover,
+.menu-btn[aria-expanded="true"] {
+    background: var(--ink);
+}
+
+.menu-btn:hover svg,
+.menu-btn[aria-expanded="true"] svg {
+    fill: var(--paper);
+}
+
+/* 表示中はマウスを動かしたときだけ出す */
+body.running .menu-btn {
+    opacity: 0;
+    pointer-events: none;
+}
+
+body.running.ui-on .menu-btn,
+body.running.menu-open .menu-btn {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+body.running:not(.ui-on):not(.menu-open) {
+    cursor: none;
+}
+
+/* ---------------------------------------------------------------- 設定メニュー */
+
+.menu {
+    position: fixed;
+    top: 68px;
+    right: 16px;
+    z-index: 40;
+    width: min(320px, calc(100% - 32px));
+    max-height: calc(100% - 84px);
+    overflow-y: auto;
+    padding: 18px 18px 14px;
+    border: var(--rule) solid var(--ink);
+    background: var(--paper);
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.menu.hidden {
+    display: none;
+}
+
+.field {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    letter-spacing: 0.12em;
+}
+
+.label output {
+    font-variant-numeric: tabular-nums;
+    opacity: 0.6;
+}
+
+.cam {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 8px;
     border-bottom: 1.5px solid var(--ink);
-    padding-bottom: 6px;
+    padding-bottom: 4px;
 }
 
-.label,
-.keys,
-.brand {
-    font-size: 11px;
-    letter-spacing: 0.25em;
-}
-
-.camera select {
+.cam select {
     flex: 1;
     min-width: 0;
     padding: 4px 0;
     border: none;
     background: transparent;
-    font-size: 13px;
+    font-size: 12px;
     cursor: pointer;
     outline: none;
 }
 
-.rescan {
+.icon {
     border: none;
     background: transparent;
-    font-size: 16px;
+    font-size: 15px;
     line-height: 1;
     cursor: pointer;
 }
 
 .camera-hint {
-    margin-top: 12px;
-    max-width: 440px;
-    font-size: 11px;
+    font-size: 10.5px;
     line-height: 1.7;
 }
 
@@ -188,86 +245,125 @@ h1 {
     padding-left: 1.2em;
 }
 
-.note {
-    margin-top: 16px;
-    max-width: 440px;
-    font-size: 12px;
-    line-height: 1.7;
-}
-
-/* ---------------------------------------------------------------- 表示中の操作バー */
-
-#dock {
-    position: fixed;
-    left: 16px;
-    right: 16px;
-    bottom: 16px;
-    z-index: 30;
-    display: flex;
-    align-items: stretch;
-    gap: 0;
-    width: max-content;
-    max-width: calc(100% - 32px);
-    flex-wrap: wrap;
-    border: var(--rule) solid var(--ink);
-    background: var(--paper);
-    opacity: 0;
-    transform: translateY(8px);
-    pointer-events: none;
-    transition: opacity 0.25s ease, transform 0.25s ease;
-}
-
-body.running.dock-on #dock {
-    opacity: 1;
-    transform: none;
-    pointer-events: auto;
-}
-
-#dock .brand,
-#dock .keys {
-    display: flex;
-    align-items: center;
-    padding: 0 16px;
-}
-
-#dock .brand {
-    font-family: var(--display);
-    font-stretch: 125%;
-    font-weight: 800;
-    letter-spacing: 0.04em;
-    font-size: 12px;
-    border-right: var(--rule) solid var(--ink);
-}
-
-#dock .keys {
-    opacity: 0.5;
-}
-
-#dock button {
-    padding: 12px 16px;
-    border: none;
-    border-right: 1.5px solid var(--ink);
-    background: var(--paper);
-    font-size: 12px;
-    font-weight: 500;
-    letter-spacing: 0.2em;
+/* スライダー：細い黒の線と四角いつまみ */
+input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 18px;
+    background: transparent;
     cursor: pointer;
 }
 
-#dock button:hover,
-#dock button.active {
+input[type="range"]::-webkit-slider-runnable-track {
+    height: 2px;
+    background: var(--ink);
+}
+
+input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 14px;
+    height: 14px;
+    margin-top: -6px;
+    background: var(--ink);
+    border: none;
+}
+
+input[type="range"]::-moz-range-track {
+    height: 2px;
+    background: var(--ink);
+}
+
+input[type="range"]::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    background: var(--ink);
+    border: none;
+    border-radius: 0;
+}
+
+.check {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.check input {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border: 2px solid var(--ink);
+    background: var(--paper);
+    cursor: pointer;
+}
+
+.check input:checked {
+    background: var(--ink);
+    box-shadow: inset 0 0 0 2px var(--paper);
+}
+
+.actions {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    border: 2px solid var(--ink);
+}
+
+.actions button {
+    padding: 10px 0;
+    border: none;
+    border-right: 1.5px solid var(--ink);
+    background: var(--paper);
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    cursor: pointer;
+}
+
+.actions button:last-child {
+    border-right: none;
+}
+
+.actions button:hover,
+.actions button.active {
     background: var(--ink);
     color: var(--paper);
 }
 
+/* カメラを動かしていない間は STOP / FREEZE / SVG は使えない */
+body:not(.running) #stopBtn,
+body:not(.running) #freezeBtn,
+body:not(.running) #svgBtn {
+    opacity: 0.3;
+    pointer-events: none;
+}
+
+.more {
+    align-self: flex-start;
+    border: none;
+    background: transparent;
+    font-size: 12px;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+}
+
+.keys {
+    font-size: 10px;
+    letter-spacing: 0.04em;
+    opacity: 0.5;
+}
+
 /* 展示モード：何も出さず、カーソルも消す */
-body.ui-hidden #dock,
+body.ui-hidden .menu-btn,
+body.ui-hidden .menu,
 body.ui-hidden .lil-gui.autoPlace {
     display: none !important;
 }
 
-body.running.ui-hidden,
-body.running:not(.dock-on) {
+body.running.ui-hidden {
     cursor: none;
 }
 
@@ -290,7 +386,7 @@ body.running:not(.dock-on) {
     display: none;
 }
 
-/* ---------------------------------------------------------------- 調整パネル（lil-gui） */
+/* ---------------------------------------------------------------- 詳細設定（lil-gui） */
 
 .lil-gui {
     --font-family: var(--mono);
@@ -313,15 +409,15 @@ body.running:not(.dock-on) {
 
 .lil-gui.autoPlace {
     top: 16px;
-    right: 16px;
+    right: 72px;
     width: 320px;
-    max-height: calc(100% - 96px);
+    max-height: calc(100% - 32px);
     border: var(--rule) solid var(--ink);
-    z-index: 40;
+    z-index: 35;
 }
 
 .lil-gui .title {
-    letter-spacing: 0.3em;
+    letter-spacing: 0.2em;
     font-weight: 500;
 }
 
@@ -332,26 +428,10 @@ body.running:not(.dock-on) {
     letter-spacing: 0.08em;
 }
 
-.lil-gui .slider-fg,
-.lil-gui .fill {
-    background: #000;
-}
-
-.lil-gui input[type="checkbox"]:checked:before {
-    color: #000;
-}
-
 @media (max-width: 640px) {
-    #dock .keys {
-        display: none;
-    }
-
-    #dock button {
-        padding: 10px 12px;
-        letter-spacing: 0.1em;
-    }
-
     .lil-gui.autoPlace {
+        right: 16px;
+        top: 68px;
         width: calc(100% - 32px);
     }
 }

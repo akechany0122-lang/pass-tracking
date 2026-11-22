@@ -47,7 +47,6 @@ const DEFAULTS = {
     showEdges: true,       // 人物の内側のエッジ（服の境目・靴など）
     innerMax: 22,          // 1人あたりの内側の線の上限
     faceFeatures: true,    // 目・眉・鼻・口（Face Landmarker）
-    faceEpsPct: 0.25,      // 顔のパーツの直線化（画面の高さに対する %）
     faceMax: 6,            // 顔の中の線の上限
     innerEpsPct: 1.4,      // 内側の線の直線化（人物の高さに対する %）
     edgeMinLenPct: 16,     // これより短いエッジは捨てる（人物の高さに対する %）
@@ -56,8 +55,10 @@ const DEFAULTS = {
     edgeInsetPct: 2,       // 外側の輪郭からどれだけ内側でエッジを取るか（%）
     // ⑤ 見た目（参考画像20枚の実測：線の太さ＝画面の高さの約1.35%で一定、人物は高さの約83%）
     //   背景は白・線は黒で固定。1人＝1本の線。
-    lineWidthPct: 1.8,     // 線の太さ（画面の高さに対する %）
-    minSegPct: 1.5,        // これより短い線分はまとめて、長い直線だけにする（画面の高さに対する %）
+    lineWidthPct: 1.6,     // 線の太さ（その人の全身の高さに対する %。近づくと太くなる。参考画像の実測 ≒1.6%）
+    maxLinePct: 5,         // 線の太さの上限（画面の高さに対する %）
+    abstraction: 1,        // 抽象度（直線化の強さ・まとめる線分の長さにかける倍率）
+    minSegPct: 1.8,        // これより短い線分はまとめて、長い直線だけにする（その人の高さに対する %）
     spikeAngle: 8,         // これより鈍い角でトンガリ（miter の針）が出る。8° ≒ miterLimit 14（11.5° = 10 が Illustrator 標準）
     mergeAngle: 9,         // これより小さい折れは1本の直線にまとめる（°）
     mirror: true,
@@ -67,7 +68,7 @@ const DEFAULTS = {
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v6';
+const PARAMS_KEY = 'substantially.params.v7';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -502,10 +503,10 @@ function oddSize(v) {
 // 髪・顔・肌（手）・持ち物の部位の境目を内側の線にする。
 // 外側の輪郭と重なる部分は捨て、人物の内側を通る部分（髪と顔、袖と手、服と持ち物の境目など）だけ残す。
 // 全体が内側にある形（顔の中の目・口、服の上のバッグなど）は閉じた多角形のまま残す。
-function classParts(w, h, hPx) {
+function classParts(w, h, hPx, sPx) {
     const out = [];
     if (!classMap) return out;
-    const eps = Math.max(0.5, hPx * params.innerEpsPct / 100);
+    const eps = Math.max(0.5, sPx * params.innerEpsPct * params.abstraction / 100);
     const minA = Math.pow(hPx * 0.015, 2); // 消すのは点状のノイズだけ（細長い形は残す）
     const minLen = hPx * params.edgeMinLenPct / 100;
     const tb = binMat.data, td = tmpMat.data, inside = insetMat.data;
@@ -562,7 +563,7 @@ function classParts(w, h, hPx) {
 }
 
 // 人物の内側（少し縮めたマスクの中）だけでエッジを取り、長い線だけを直線化する
-function edgeLines(w, h, hPx) {
+function edgeLines(w, h, hPx, sPx) {
     const out = [];
     if (!edgesReady) return out;
     cv.bitwise_and(edgeMat, insetMat, tmpMat);
@@ -570,7 +571,7 @@ function edgeLines(w, h, hPx) {
     const hier = new cv.Mat();
     cv.findContours(tmpMat, contours, hier, cv.RETR_LIST, cv.CHAIN_APPROX_NONE);
     const minLen = hPx * params.edgeMinLenPct / 100;
-    const eps = Math.max(0.5, hPx * params.innerEpsPct / 100);
+    const eps = Math.max(0.5, sPx * params.innerEpsPct * params.abstraction / 100);
     const d2 = (p, q) => (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2;
     for (let i = 0; i < contours.size(); i++) {
         const ct = contours.get(i);
@@ -629,8 +630,8 @@ function selectInner(items) {
 
 // 抽象化：短すぎる線分をまとめ、ゆるい折れを消して、長い直線だけの形にする（要素ごとに行う）。
 // トンガリは足さない。形が鋭角に折れたところだけが、miter で自然に尖る。
-function abstractPts(pts, closed, ax) {
-    const minSeg = params.minSegPct / 100;
+function abstractPts(pts, closed, ax, size) {
+    const minSeg = params.minSegPct / 100 * size * params.abstraction;
     const len = (p, q) => Math.hypot((p[0] - q[0]) * ax, p[1] - q[1]);
     let out = [pts[0]];
     for (let k = 1; k < pts.length; k++) {
@@ -756,26 +757,35 @@ function detectFaces(vw, vh, poseLms) {
     return out;
 }
 
-// 1つの顔 → { center: [x,y], feats: [{ pts, closed }] }（座標は 0〜1）
+// 1つの顔 → { center, faceH, feats: [{ pts, closed }] }（座標は 0〜1）
+// 曲線をなぞらず、パーツの要所の点だけを直線で結んで記号にする。
+//   目：目じり・目がしら・上まぶたの頂点の三角形（閉じていれば1本の直線）
+//   眉：眉がしら・眉山・眉じりの折れ線
+//   鼻：眉間 → 鼻先 → 小鼻の「く」の字
+//   口：口角どうしの1本の直線（開いていれば口角・上唇・下唇の四角形）
 function faceFeatures(lm, ax) {
-    const eps = params.faceEpsPct / 100;
+    const P = (i) => [lm[i].x, lm[i].y];
+    const dist = (a, b) => Math.hypot((a[0] - b[0]) * ax, a[1] - b[1]);
     const feats = [];
-    for (const part of FACE_PARTS) {
-        const raw = part.idx.map(i => [lm[i].x * ax, lm[i].y]);
-        let pts;
-        if (part.closed) {
-            pts = simplifyOpen(raw.concat([raw[0]]), eps).slice(0, -1);
-            if (pts.length < 3) pts = [raw[0], raw[Math.floor(raw.length / 2)]]; // つぶれたら線に
-        } else {
-            pts = simplifyOpen(raw, eps);
-        }
-        feats.push({ pts: pts.map(([x, y]) => [x / ax, y]), closed: part.closed && pts.length >= 3 });
-    }
-    return { center: [lm[1].x, lm[1].y], feats };
+    const eye = (c1, c2, up, lo) => {
+        const A = P(c1), B = P(c2), U = P(up), L = P(lo);
+        if (dist(U, L) < dist(A, B) * 0.22) feats.push({ pts: [A, B], closed: false });
+        else feats.push({ pts: [A, U, B], closed: true });
+    };
+    eye(33, 133, 159, 145);   // 右目
+    eye(362, 263, 386, 374);  // 左目
+    feats.push({ pts: [P(107), P(105), P(70)], closed: false });   // 右眉
+    feats.push({ pts: [P(336), P(334), P(300)], closed: false });  // 左眉
+    feats.push({ pts: [P(6), P(4), P(98)], closed: false });       // 鼻
+    const m1 = P(61), m2 = P(291);
+    if (dist(P(13), P(14)) > dist(m1, m2) * 0.18) feats.push({ pts: [m1, P(0), m2, P(17)], closed: true });
+    else feats.push({ pts: [m1, m2], closed: false });
+    return { center: P(1), faceH: dist(P(10), P(152)), feats };
 }
 
 // 1人分のマスク → { h: 人物の高さ(0〜1), path: 1本の線, parts: 要素の数 }
-function trackToFigure(mask, w, h, faces) {
+function trackToFigure(track, w, h, faces) {
+    const mask = track.mask;
     // ② 二値化 → オープニング（ノイズを消す）→ クロージング（隙間を埋める）
     const thr = params.threshold;
     const bin = binMat.data;
@@ -796,6 +806,23 @@ function trackToFigure(mask, w, h, faces) {
     if (maxY < 0) return null;
     const hPx = maxY - minY + 1;
 
+    // この人の顔（鼻先がマスクの中にある顔）
+    const myFaces = [];
+    for (let k = faces.length - 1; k >= 0; k--) {
+        const [cx, cy] = faces[k].center;
+        const fx = Math.round(cx * w), fy = Math.round(cy * h);
+        if (fx >= 0 && fy >= 0 && fx < w && fy < h && bin[fy * w + fx]) myFaces.push(...faces.splice(k, 1));
+    }
+
+    // 人の「大きさ」（全身の高さの見積もり。画面の高さ＝1）。
+    // 画面に近づいて体が画面からはみ出しても、顔の大きさから全身の高さを見積もる
+    // （額〜あごは身長の約13%）。線の太さ・抽象度はこれに比例させ、見た目の比率を一定にする
+    let est = hPx / h;
+    for (const fc of myFaces) est = Math.max(est, fc.faceH / 0.13);
+    track.scale = track.scale ? track.scale * 0.75 + est * 0.25 : est;
+    const scale = track.scale;
+    const sPx = Math.min(scale * h, hPx * 3); // 直線化の基準（極端な値にならないよう上限）
+
     // ③ 外側の輪郭と内側の穴（RETR_CCOMP）→ ④ 直線化 → ⑤ 小さな輪郭を捨てる
     const contours = new cv.MatVector();
     const hier = new cv.Mat();
@@ -804,7 +831,7 @@ function trackToFigure(mask, w, h, faces) {
     const total = w * h;
     const minA = params.minArea / 100 * total;
     const minHA = params.minHoleArea / 100 * total;
-    const eps = Math.max(0.5, hPx * params.outerEpsPct / 100);
+    const eps = Math.max(0.5, sPx * params.outerEpsPct * params.abstraction / 100);
     const fig = { h: hPx / h, contours: [], lines: [] };
 
     for (let i = 0; i < contours.size(); i++) {
@@ -835,31 +862,24 @@ function trackToFigure(mask, w, h, faces) {
     // 内側の線（部位の境目＋人物の内側のエッジ）。外側の輪郭から少し内側の範囲だけを使う
     cv.erode(binMat, insetMat, getKernel(oddSize(Math.max(3, hPx * params.edgeInsetPct / 100))));
     let inner = [];
-    if (params.showParts) inner.push(...classParts(w, h, hPx));
-    if (params.showEdges) inner.push(...edgeLines(w, h, hPx));
-
-    // この人の顔（鼻先がマスクの中にある顔）
-    const myFaces = [];
-    for (let k = faces.length - 1; k >= 0; k--) {
-        const [cx, cy] = faces[k].center;
-        const fx = Math.round(cx * w), fy = Math.round(cy * h);
-        if (fx >= 0 && fy >= 0 && fx < w && fy < h && bin[fy * w + fx]) myFaces.push(...faces.splice(k, 1));
-    }
+    if (params.showParts) inner.push(...classParts(w, h, hPx, sPx));
+    if (params.showEdges) inner.push(...edgeLines(w, h, hPx, sPx));
     // 顔のパーツが取れたら、顔の中のエッジや穴は使わない（二重にならないように）
     if (myFaces.length) inner = inner.filter(it => !it.face);
 
     const ax = state.vw && state.vh ? state.vw / state.vh : 16 / 9;
+    const sN = sPx / h;
     for (const c of fig.contours) {
-        c.outer = abstractPts(c.outer, true, ax);
-        c.holes = c.holes.map(hl => abstractPts(hl, true, ax)).filter(hl => hl.length >= 3);
+        c.outer = abstractPts(c.outer, true, ax, sN);
+        c.holes = c.holes.map(hl => abstractPts(hl, true, ax, sN)).filter(hl => hl.length >= 3);
     }
     fig.lines = selectInner(inner)
-        .map(({ pts, closed }) => ({ pts: abstractPts(pts, closed, ax), closed }))
+        .map(({ pts, closed }) => ({ pts: abstractPts(pts, closed, ax, sN), closed }))
         .filter(l => l.pts.length >= 2);
     for (const fc of myFaces) fig.lines.push(...fc.feats); // 目・眉・鼻・口（細かいので抽象化しすぎない）
     const path = linkFigure(fig.contours.filter(c => c.outer.length >= 3), fig.lines, ax);
     if (!path) return null;
-    return { h: fig.h, path, parts: fig.contours.reduce((m, c) => m + 1 + c.holes.length, 0) + fig.lines.length };
+    return { h: fig.h, scale, path, parts: fig.contours.reduce((m, c) => m + 1 + c.holes.length, 0) + fig.lines.length };
 }
 
 // ----------------------------------------------------------------------------
@@ -967,7 +987,7 @@ function processFrame() {
     const next = [];
     const pool = faces.slice();
     for (const t of tracks) {
-        const f = trackToFigure(t.mask, w, h, pool);
+        const f = trackToFigure(t, w, h, pool);
         if (f) next.push(f);
     }
     figures = next;
@@ -1195,6 +1215,7 @@ startBtn.addEventListener('click', () => { if (!state.streaming) startCamera(); 
 document.getElementById('stopBtn').addEventListener('click', () => {
     toggleFreeze(false);
     stopCamera();
+    closeMenu();
 });
 
 // ----------------------------------------------------------------------------
@@ -1267,11 +1288,12 @@ function render() {
         ctx.lineJoin = 'miter';           // 鋭角は黒いトゲ（針）になる
         ctx.miterLimit = miterLimitFor(params.spikeAngle);
         ctx.lineCap = 'butt';
-        // 線の太さは画面の高さに対して一定（参考画像と同じ。人が小さくても線は細くならない）
-        ctx.lineWidth = Math.max(1, ch * params.lineWidthPct / 100);
-
         // 1人＝1本の線。beginPath から stroke まで、途中で途切れない
         for (const f of figures) {
+            // 線の太さは、その人の大きさ（全身の高さの見積もり）に比例。
+            // 近づけば太く、離れれば細くなり、人に対する線の見え方が一定になる
+            ctx.lineWidth = Math.max(1, Math.min(f.scale * vh * sc * params.lineWidthPct / 100,
+                ch * params.maxLinePct / 100));
             const pts = f.path;
             ctx.beginPath();
             for (let j = 0; j < pts.length; j++) {
@@ -1359,12 +1381,12 @@ function exportSVG() {
     const f = (n) => (Math.round(n * 100) / 100).toString();
     const pt = ([x, y]) => `${f((params.mirror ? 1 - x : x) * vw)} ${f(y * vh)}`;
     // 画面で見えている太さを映像の座標に換算
-    const sw = f((canvas.height * params.lineWidthPct / 100) / (state.renderScale * (window.devicePixelRatio || 1)));
+    const maxW = (canvas.height * params.maxLinePct / 100) / (state.renderScale * (window.devicePixelRatio || 1));
     const paths = figures.map((fig, i) =>
-        `    <path id="person_${i + 1}" d="M ${fig.path.map(pt).join(' L ')} Z"/>`).join('\n');
+        `    <path id="person_${i + 1}" stroke-width="${f(Math.min(fig.scale * vh * params.lineWidthPct / 100, maxW))}" d="M ${fig.path.map(pt).join(' L ')} Z"/>`).join('\n');
     const svg = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}">
-  <g id="SUBSTANTIALLY" fill="none" stroke="${INK}" stroke-width="${sw}" stroke-linejoin="miter" stroke-miterlimit="${f(miterLimitFor(params.spikeAngle))}" stroke-linecap="butt">
+  <g id="SUBSTANTIALLY" fill="none" stroke="${INK}" stroke-linejoin="miter" stroke-miterlimit="${f(miterLimitFor(params.spikeAngle))}" stroke-linecap="butt">
 ${paths}
   </g>
 </svg>
@@ -1386,33 +1408,87 @@ function toggleFullscreen() {
     else document.documentElement.requestFullscreen().catch(err => console.error(err));
 }
 
-// H：展示モード（操作バーも調整パネルも出さない、カーソルも消す）
+// H：展示モード（三点ボタンも設定も出さない、カーソルも消す）
 function toggleUI() {
     document.body.classList.toggle('ui-hidden');
-    if (document.body.classList.contains('ui-hidden') && gui) gui.hide();
+    if (document.body.classList.contains('ui-hidden')) {
+        closeMenu();
+        if (gui) gui.hide();
+    }
 }
 
 function toggleTune(force) {
     if (!gui) return;
     const show = typeof force === 'boolean' ? force : gui._hidden;
     gui.show(show);
-    document.getElementById('tuneBtn').classList.toggle('active', show);
-    if (show) document.body.classList.remove('ui-hidden');
+    if (show) {
+        closeMenu();
+        document.body.classList.remove('ui-hidden');
+    }
 }
 
+// 設定の値が変わったら、三点メニューと詳細設定の両方に反映
 function refreshGUI() {
     if (gui) gui.controllersRecursive().forEach(c => c.updateDisplay());
+    syncMenu();
 }
 
-// 操作バー：マウスを動かすと現れ、しばらく動かさないと消える
-const dock = document.getElementById('dock');
-let dockTimer = null;
+// ---- 三点メニュー（よく使う設定だけ）
+const menu = document.getElementById('menu');
+const menuBtn = document.getElementById('menuBtn');
+const lwRange = document.getElementById('lwRange');
+const absRange = document.getElementById('absRange');
+const amtRange = document.getElementById('amtRange');
+const mirrorChk = document.getElementById('mirrorChk');
+
+function syncMenu() {
+    lwRange.value = params.lineWidthPct;
+    absRange.value = params.abstraction;
+    amtRange.value = params.innerMax;
+    mirrorChk.checked = params.mirror;
+    document.getElementById('lwOut').textContent = (+params.lineWidthPct).toFixed(2);
+    document.getElementById('absOut').textContent = (+params.abstraction).toFixed(2);
+    document.getElementById('amtOut').textContent = params.innerMax;
+}
+function bindMenu(el, key, parse) {
+    el.addEventListener('input', () => {
+        params[key] = parse(el);
+        saveParams();
+        refreshGUI();
+    });
+}
+bindMenu(lwRange, 'lineWidthPct', el => parseFloat(el.value));
+bindMenu(absRange, 'abstraction', el => parseFloat(el.value));
+bindMenu(amtRange, 'innerMax', el => parseInt(el.value, 10));
+bindMenu(mirrorChk, 'mirror', el => el.checked);
+syncMenu();
+
+function openMenu() {
+    menu.classList.remove('hidden');
+    menuBtn.setAttribute('aria-expanded', 'true');
+    document.body.classList.add('menu-open');
+}
+function closeMenu() {
+    menu.classList.add('hidden');
+    menuBtn.setAttribute('aria-expanded', 'false');
+    document.body.classList.remove('menu-open');
+}
+menuBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (menu.classList.contains('hidden')) openMenu(); else closeMenu();
+});
+document.addEventListener('pointerdown', (e) => {
+    if (!menu.contains(e.target) && !menuBtn.contains(e.target)) closeMenu();
+});
+
+// 表示中、三点ボタンはマウスを動かしたときだけ現れ、しばらくすると消える（カーソルも）
+let uiTimer = null;
 function pokeDock() {
-    document.body.classList.add('dock-on');
-    clearTimeout(dockTimer);
-    dockTimer = setTimeout(() => {
-        if (dock.matches(':hover')) return pokeDock();
-        document.body.classList.remove('dock-on');
+    document.body.classList.add('ui-on');
+    clearTimeout(uiTimer);
+    uiTimer = setTimeout(() => {
+        if (document.body.classList.contains('menu-open') || menuBtn.matches(':hover')) return pokeDock();
+        document.body.classList.remove('ui-on');
     }, 2500);
 }
 document.addEventListener('mousemove', pokeDock);
@@ -1421,7 +1497,7 @@ document.addEventListener('touchstart', pokeDock, { passive: true });
 document.getElementById('freezeBtn').addEventListener('click', () => toggleFreeze());
 document.getElementById('svgBtn').addEventListener('click', exportSVG);
 document.getElementById('fullBtn').addEventListener('click', toggleFullscreen);
-document.getElementById('tuneBtn').addEventListener('click', () => toggleTune());
+document.getElementById('tuneBtn').addEventListener('click', () => toggleTune(true));
 
 document.addEventListener('keydown', (e) => {
     const tag = (e.target && e.target.tagName) || '';
@@ -1433,6 +1509,7 @@ document.addEventListener('keydown', (e) => {
         case 's': exportSVG(); break;
         case 'f': toggleFullscreen(); break;
         case 'r': params.refShow = !params.refShow; saveParams(); refreshGUI(); break;
+        case 'escape': closeMenu(); if (gui) gui.hide(); break;
         default: return;
     }
 });
@@ -1450,7 +1527,7 @@ function onModelChange() {
 
 function buildGUI() {
     if (!window.lil || !window.lil.GUI) return;
-    gui = new lil.GUI({ title: 'TUNE' });
+    gui = new lil.GUI({ title: '詳細設定' });
     gui.hide();
 
     const fSeg = gui.addFolder('① 切り抜き');
@@ -1484,7 +1561,6 @@ function buildGUI() {
     fInner.add(params, 'showEdges').name('内側のエッジ（服の境目など）');
     fInner.add(params, 'innerMax', 0, 150, 1).name('線の本数（上限）');
     fInner.add(params, 'faceFeatures').name('目・眉・鼻・口').onChange(onModelChange);
-    fInner.add(params, 'faceEpsPct', 0, 1, 0.01).name('顔のパーツの直線化（%）');
     fInner.add(params, 'faceMax', 0, 20, 1).name('顔の線（パーツが取れないとき）');
     fInner.add(params, 'innerEpsPct', 0.1, 2, 0.05).name('直線化（身長の%）');
     fInner.add(params, 'edgeMinLenPct', 0.5, 20, 0.5).name('最短の線（身長の%）');
@@ -1493,7 +1569,9 @@ function buildGUI() {
     fInner.add(params, 'edgeInsetPct', 0, 8, 0.5).name('輪郭からの内側幅（%）');
 
     const fLook = gui.addFolder('⑤ 見た目');
-    fLook.add(params, 'lineWidthPct', 0.3, 6, 0.05).name('線の太さ（画面の高さの%）');
+    fLook.add(params, 'lineWidthPct', 0.3, 6, 0.05).name('線の太さ（身長の%）');
+    fLook.add(params, 'maxLinePct', 1, 20, 0.5).name('線の太さの上限（画面の%）');
+    fLook.add(params, 'abstraction', 0.3, 3, 0.05).name('抽象度');
     fLook.add(params, 'minSegPct', 0, 4, 0.05).name('最短の線分（%）');
     fLook.add(params, 'spikeAngle', 2, 60, 0.5).name('トンガリが出る角度（°）');
     fLook.add(params, 'mergeAngle', 0, 30, 0.5).name('直線にまとめる折れ（°）');
@@ -1528,5 +1606,6 @@ function buildGUI() {
     fAct.add(stats, 'ink').name('インク量（%）').listen().disable();
 
     gui.onFinishChange(saveParams);
+    gui.onChange(syncMenu);
 }
 buildGUI();

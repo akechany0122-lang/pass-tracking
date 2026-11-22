@@ -7,10 +7,9 @@
     <title>SUBSTANTIALLY</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@125,800&family=IBM+Plex+Mono:wght@400;500&display=swap"
-        rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=13">
-    <!-- 調整パネル（MediaPipe tasks-vision は main.js から読み込み） -->
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css?v=14">
+    <!-- 詳細設定（MediaPipe tasks-vision は main.js から読み込み） -->
     <script src="https://cdn.jsdelivr.net/npm/lil-gui@0.19.2/dist/lil-gui.umd.min.js"></script>
 </head>
 
@@ -18,24 +17,25 @@
     <canvas id="canvas"></canvas>
     <video id="webcam" autoplay playsinline muted></video>
 
-    <!-- はじめの画面 -->
+    <!-- 開くとボタンだけ。押すと始まる -->
     <section id="intro">
-        <div class="intro-inner">
-            <svg class="mark" viewBox="0 0 240 60" aria-hidden="true">
-                <polyline points="6,48 92,40 104,8 118,46 234,36" fill="none" stroke="#000" stroke-width="9"
-                    stroke-linejoin="miter" stroke-miterlimit="10" stroke-linecap="butt" />
-            </svg>
-            <h1>SUBSTANTIALLY</h1>
-            <p class="sub">実体として、実質的に</p>
+        <button id="startBtn" class="start" disabled>LOADING</button>
+        <p id="introNote" class="note"></p>
+    </section>
 
-            <button id="startBtn" class="start" disabled>LOADING</button>
+    <!-- 設定（三点ボタン） -->
+    <button id="menuBtn" class="menu-btn" type="button" aria-label="設定" aria-expanded="false">
+        <svg viewBox="0 0 4 18" aria-hidden="true"><rect x="0" y="0" width="4" height="4" /><rect x="0" y="7" width="4" height="4" /><rect x="0" y="14" width="4" height="4" /></svg>
+    </button>
 
-            <div class="camera">
-                <span class="label">CAMERA</span>
+    <div id="menu" class="menu hidden" role="dialog" aria-label="設定">
+        <div class="field">
+            <span class="label">CAMERA</span>
+            <div class="cam">
                 <select id="cameraSelect">
                     <option value="">デフォルト</option>
                 </select>
-                <button id="cameraRescanBtn" type="button" class="rescan" title="カメラを再検索">↻</button>
+                <button id="cameraRescanBtn" type="button" class="icon" title="カメラを再検索">↻</button>
             </div>
             <details id="cameraHint" class="camera-hint hidden">
                 <summary>ニコンのカメラが表示されない場合</summary>
@@ -47,24 +47,39 @@
                     <li>↻ ボタンで再検索（それでも出ない場合はブラウザを再起動）</li>
                 </ol>
             </details>
-            <p id="introNote" class="note"></p>
         </div>
-    </section>
 
-    <!-- 表示中の操作バー（マウスを動かすと現れる） -->
-    <nav id="dock">
-        <span class="brand">SUBSTANTIALLY</span>
-        <button id="freezeBtn" type="button" title="静止（Space）">FREEZE</button>
-        <button id="svgBtn" type="button" title="SVG 書き出し（S）">SVG</button>
-        <button id="fullBtn" type="button" title="フルスクリーン（F）">FULL</button>
-        <button id="tuneBtn" type="button" title="調整パネル（G）">TUNE</button>
-        <button id="stopBtn" type="button" title="カメラを止める">STOP</button>
-        <span class="keys">H 展示モード</span>
-    </nav>
+        <label class="field">
+            <span class="label">線の太さ <output id="lwOut"></output></span>
+            <input type="range" id="lwRange" min="0.5" max="5" step="0.05">
+        </label>
+        <label class="field">
+            <span class="label">抽象度 <output id="absOut"></output></span>
+            <input type="range" id="absRange" min="0.3" max="3" step="0.05">
+        </label>
+        <label class="field">
+            <span class="label">内側の線の量 <output id="amtOut"></output></span>
+            <input type="range" id="amtRange" min="0" max="60" step="1">
+        </label>
+        <label class="check">
+            <input type="checkbox" id="mirrorChk">
+            <span>左右反転</span>
+        </label>
+
+        <div class="actions">
+            <button id="freezeBtn" type="button" title="静止（Space）">FREEZE</button>
+            <button id="svgBtn" type="button" title="SVG 書き出し（S）">SVG</button>
+            <button id="fullBtn" type="button" title="フルスクリーン（F）">FULL</button>
+            <button id="stopBtn" type="button" title="カメラを止める">STOP</button>
+        </div>
+
+        <button id="tuneBtn" type="button" class="more">詳細設定</button>
+        <p class="keys">Space 静止 ／ S SVG ／ F 全画面 ／ H 展示モード</p>
+    </div>
 
     <div id="statusBadge" class="status-badge hidden"></div>
 
-    <script src="main.js?v=13"></script>
+    <script src="main.js?v=14"></script>
     <!-- OpenCV.js 4.10（旧 4.2 ビルドは MediaPipe と同じページで読むと固まるため変更） -->
     <script async src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"
         type="text/javascript"></script>
