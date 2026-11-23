@@ -50,7 +50,7 @@ const DEFAULTS = {
     faceStyle: 'image',    // 'image'：映像の陰影と輪郭から取る／'symbol'：決まった記号
     faceShadow: 1.1,       // 陰影とみなす暗さ（顔の平均から標準偏差の何倍暗いか）
     faceAbsPct: 6,         // 顔の線の直線化（顔の大きさに対する %）
-    faceMax: 6,            // 顔の中の線の上限
+    faceMax: 8,            // 頭（髪＋顔）の中の線の上限
     innerEpsPct: 1.4,      // 内側の線の直線化（人物の高さに対する %）
     edgeMinLenPct: 16,     // これより短いエッジは捨てる（人物の高さに対する %）
     edgeLow: 60,           // Canny のしきい値
@@ -71,7 +71,7 @@ const DEFAULTS = {
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v8';
+const PARAMS_KEY = 'substantially.params.v9';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -760,14 +760,15 @@ function detectFaces(vw, vh, poseLms) {
     return out;
 }
 
-// 顔の中の線を、実際の映像の陰影と輪郭から取る（体の線と同じ取り方）。
-// 顔の位置と範囲だけを Face Landmarker の点で決め、その中で
-//   陰影：顔の明るさより暗い部分（目・眉・鼻の影・口・ひげ・前髪など）→ 閉じた多角形
+// 頭（髪＋顔）の中の線を、実際の映像の陰影と輪郭から取る。
+// 目・口をパーツとして別々に描くのではなく、頭全体を1つの絵として見て、暗い所の形をそのまま取る。
+// たとえば前髪が目にかかっていれば、前髪と目は1つの暗い形になり、その境目は描かない。
+//   陰影：顔の肌より暗い部分（髪・前髪・目・眉・鼻の影・口・ひげ）→ 形の輪郭
+//         頭の外側の輪郭と重なる部分は捨てる（外側の輪郭はすでに描いている）
 //   輪郭：エッジ（まぶた・鼻すじ・唇・あごの線など）→ 開いた線
-// を取り出して直線化する。顔ごと・表情ごとに形が変わる。
 const FACE_OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377,
     152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
-const FS = 192; // 顔を切り出して処理する大きさ（px）
+const FS = 224; // 頭を切り出して処理する大きさ（px）
 const featCanvas = document.createElement('canvas');
 featCanvas.width = featCanvas.height = FS;
 const featCtx = featCanvas.getContext('2d', { willReadFrequently: true });
@@ -781,65 +782,110 @@ function faceFromImage(lm, vw, vh, ax) {
         if (x < minX) minX = x; if (x > maxX) maxX = x;
         if (y < minY) minY = y; if (y > maxY) maxY = y;
     }
-    const side = Math.max(maxX - minX, maxY - minY) * 1.08;
-    if (!(side > 8)) return base;
-    const x0 = (minX + maxX) / 2 - side / 2, y0 = (minY + maxY) / 2 - side / 2, k = FS / side;
+    const fSide = Math.max(maxX - minX, maxY - minY);
+    if (!(fSide > 8)) return base;
+    // 髪まで入るよう、顔より大きく、少し上にずらして切り出す
+    const side = fSide * 1.8;
+    const x0 = (minX + maxX) / 2 - side / 2, y0 = (minY + maxY) / 2 - fSide * 0.18 - side / 2, k = FS / side;
+    featCtx.fillStyle = '#fff';
+    featCtx.fillRect(0, 0, FS, FS);
     featCtx.drawImage(video, x0, y0, side, side, 0, 0, FS, FS);
+    const fPx = fSide * k; // 切り出し画像の中の顔の大きさ
 
     const mats = [];
     const M = (m) => (mats.push(m), m);
     const feats = [];
+    let box = null;
     try {
         const rgba = M(cv.matFromImageData(featCtx.getImageData(0, 0, FS, FS)));
         const gray = M(new cv.Mat());
         cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
         cv.GaussianBlur(gray, gray, new cv.Size(3, 3), 0);
 
-        // 顔の範囲（輪郭の点で囲み、少し内側に縮める）
-        const mask = M(cv.Mat.zeros(FS, FS, cv.CV_8UC1));
+        // 顔の肌の範囲（明るさの基準に使う）
+        const skin = M(cv.Mat.zeros(FS, FS, cv.CV_8UC1));
         const flat = [];
         for (const i of FACE_OVAL) flat.push(Math.round((lm[i].x * vw - x0) * k), Math.round((lm[i].y * vh - y0) * k));
         const poly = M(cv.matFromArray(FACE_OVAL.length, 1, cv.CV_32SC2, flat));
         const polys = M(new cv.MatVector());
         polys.push_back(poly);
-        cv.fillPoly(mask, polys, new cv.Scalar(255));
-        cv.erode(mask, mask, getKernel(oddSize(FS * 0.04)));
+        cv.fillPoly(skin, polys, new cv.Scalar(255));
 
-        const eps = FS * params.faceAbsPct / 100;
+        // 頭の範囲＝髪と顔（切り抜きのクラスから）＋顔の輪郭。1つのかたまりとして扱う
+        const head = M(new cv.Mat());
+        skin.copyTo(head);
+        if (classMap && procW && procH) {
+            const hd = head.data;
+            for (let v = 0; v < FS; v++) {
+                const py = Math.floor((y0 + (v + 0.5) / k) / vh * procH);
+                if (py < 0 || py >= procH) continue;
+                for (let u = 0; u < FS; u++) {
+                    const px = Math.floor((x0 + (u + 0.5) / k) / vw * procW);
+                    if (px < 0 || px >= procW) continue;
+                    const c = classMap[py * procW + px];
+                    if (c === CLS.hair || c === CLS.face) hd[v * FS + u] = 255;
+                }
+            }
+            cv.morphologyEx(head, head, cv.MORPH_CLOSE, getKernel(oddSize(fPx * 0.08)));
+        }
+        // 外側の輪郭と重ならないよう、少し内側だけを使う
+        const inset = M(new cv.Mat());
+        cv.erode(head, inset, getKernel(oddSize(fPx * 0.05)));
+        cv.erode(skin, skin, getKernel(oddSize(fPx * 0.08)));
+
+        const eps = fPx * params.faceAbsPct / 100;
         const toVideo = ([x, y]) => [(x0 + (x + 0.5) / k) / vw, (y0 + (y + 0.5) / k) / vh];
         const items = [];
+        const minLen = fPx * 0.12;
+        const ins = inset.data;
+        const runsOf = (all, closedIfInside, len) => {
+            const isIn = all.map(([x, y]) => ins[y * FS + x] > 0);
+            const start = isIn.indexOf(false);
+            if (start < 0) {
+                if (closedIfInside) return [{ pts: all, closed: true, len }];
+                return [{ pts: all, closed: false, len }];
+            }
+            const out = [];
+            let run = [];
+            const flush = () => { if (run.length >= minLen) out.push({ pts: run, closed: false, len: run.length }); run = []; };
+            for (let j = 1; j <= all.length; j++) {
+                const q = (start + j) % all.length;
+                if (isIn[q]) run.push(all[q]); else flush();
+            }
+            flush();
+            return out;
+        };
 
-        // 陰影：顔の平均より暗いところ
+        // 陰影：顔の肌の明るさより暗いところ（髪も目も区別しない）
         const mean = M(new cv.Mat()), sd = M(new cv.Mat());
-        cv.meanStdDev(gray, mean, sd, mask);
+        cv.meanStdDev(gray, mean, sd, skin);
         const dark = M(new cv.Mat());
         cv.threshold(gray, dark, mean.data64F[0] - params.faceShadow * sd.data64F[0], 255, cv.THRESH_BINARY_INV);
-        cv.bitwise_and(dark, mask, dark);
+        cv.bitwise_and(dark, head, dark);
         cv.morphologyEx(dark, dark, cv.MORPH_OPEN, getKernel(3));
+        cv.morphologyEx(dark, dark, cv.MORPH_CLOSE, getKernel(oddSize(fPx * 0.03)));
         const cs = M(new cv.MatVector()), hi = M(new cv.Mat());
-        cv.findContours(dark, cs, hi, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE);
+        cv.findContours(dark, cs, hi, cv.RETR_LIST, cv.CHAIN_APPROX_NONE);
         for (let i = 0; i < cs.size(); i++) {
             const c = M(cs.get(i));
-            const area = Math.abs(cv.contourArea(c));
-            if (area < FS * FS * 0.0015) continue;
-            const ap = M(new cv.Mat());
-            cv.approxPolyDP(c, ap, eps, true);
-            const pts = contourPoints(ap);
-            if (pts.length >= 3) items.push({ pts, closed: true, len: cv.arcLength(c, true) });
-            else if (pts.length === 2) items.push({ pts, closed: false, len: cv.arcLength(c, true) / 2 });
+            if (Math.abs(cv.contourArea(c)) < fPx * fPx * 0.004) continue;
+            for (const r of runsOf(contourPoints(c), true, cv.arcLength(c, true))) {
+                const pts = r.closed ? simplifyClosed(r.pts, eps) : simplifyOpen(r.pts, eps);
+                if (pts.length >= (r.closed ? 3 : 2)) items.push({ pts, closed: r.closed, len: r.len });
+            }
         }
 
-        // 輪郭：顔の中のエッジ（長いものだけ）
+        // 輪郭：頭の中のエッジ（長いものだけ）
         const edges = M(new cv.Mat());
         cv.Canny(gray, edges, params.edgeLow * 0.8, params.edgeHigh * 0.8);
-        cv.bitwise_and(edges, mask, edges);
+        cv.bitwise_and(edges, inset, edges);
         const es = M(new cv.MatVector()), eh = M(new cv.Mat());
         cv.findContours(edges, es, eh, cv.RETR_LIST, cv.CHAIN_APPROX_NONE);
         const d2 = (p, q) => (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2;
         for (let i = 0; i < es.size(); i++) {
             const c = M(es.get(i));
             const len = cv.arcLength(c, true) / 2;
-            if (len < FS * 0.12) continue;
+            if (len < minLen) continue;
             const all = contourPoints(c);
             let a = 0, b = 0, best = -1;
             for (let j = 0; j < all.length; j++) { const v = d2(all[j], all[0]); if (v > best) { best = v; a = j; } }
@@ -848,18 +894,32 @@ function faceFromImage(lm, vw, vh, ax) {
             const seg = [];
             for (let j = a; ; j = (j + 1) % all.length) { seg.push(all[j]); if (j === b) break; }
             const pts = simplifyOpen(seg, eps);
-            if (pts.length >= 2) items.push({ pts, closed: false, len: len * 0.8 }); // 陰影の形を少し優先
+            if (pts.length >= 2) items.push({ pts, closed: false, len: len * 0.7 }); // 陰影の形を優先
         }
 
         items.sort((p, q) => q.len - p.len);
         for (const it of items.slice(0, params.faceMax)) feats.push({ pts: it.pts.map(toVideo), closed: it.closed });
+
+        // 頭の範囲（体の内側の線のうち、ここに入るものは使わない）
+        const r = cv.boundingRect(head);
+        box = [(x0 + r.x / k) / vw, (y0 + r.y / k) / vh, (x0 + (r.x + r.width) / k) / vw, (y0 + (r.y + r.height) / k) / vh];
     } catch (e) {
-        console.warn('顔の陰影を取得できませんでした', e);
+        console.warn('頭の陰影を取得できませんでした', e);
     } finally {
         for (const m of mats) m.delete();
     }
     // 暗さの差がほとんどない顔（照明が平ら）では、記号で補う
-    return feats.length >= 2 ? { center: base.center, faceH: base.faceH, feats } : base;
+    return feats.length >= 2 ? { center: base.center, faceH: base.faceH, feats, box } : base;
+}
+
+// 閉じた点列を直線化する（approxPolyDP）
+function simplifyClosed(pts, eps) {
+    const m = cv.matFromArray(pts.length, 1, cv.CV_32SC2, pts.flat());
+    const ap = new cv.Mat();
+    cv.approxPolyDP(m, ap, eps, true);
+    const out = contourPoints(ap);
+    m.delete(); ap.delete();
+    return out;
 }
 
 // 1つの顔 → { center, faceH, feats: [{ pts, closed }] }（座標は 0〜1）
@@ -969,8 +1029,19 @@ function trackToFigure(track, w, h, faces) {
     let inner = [];
     if (params.showParts) inner.push(...classParts(w, h, hPx, sPx));
     if (params.showEdges) inner.push(...edgeLines(w, h, hPx, sPx));
-    // 顔のパーツが取れたら、顔の中のエッジや穴は使わない（二重にならないように）
+    // 顔が取れたら、顔の中のエッジや穴は使わない（二重にならないように）。
+    // 頭の陰影を取れた場合は、頭の範囲（髪と顔）に入る線もすべて頭の側に任せる
     if (myFaces.length) inner = inner.filter(it => !it.face);
+    for (const fc of myFaces) {
+        if (!fc.box) continue;
+        const [bx0, by0, bx1, by1] = fc.box;
+        inner = inner.filter(it => {
+            let mx = 0, my = 0;
+            for (const p of it.pts) { mx += p[0]; my += p[1]; }
+            mx /= it.pts.length; my /= it.pts.length;
+            return !(mx > bx0 && mx < bx1 && my > by0 && my < by1);
+        });
+    }
 
     const ax = state.vw && state.vh ? state.vw / state.vh : 16 / 9;
     const sN = sPx / h;
@@ -1667,9 +1738,9 @@ function buildGUI() {
     fInner.add(params, 'innerMax', 0, 150, 1).name('線の本数（上限）');
     fInner.add(params, 'faceFeatures').name('目・眉・鼻・口').onChange(onModelChange);
     fInner.add(params, 'faceStyle', { '映像の陰影と輪郭': 'image', '決まった記号': 'symbol' }).name('顔の描き方');
-    fInner.add(params, 'faceShadow', 0, 2.5, 0.05).name('顔の陰影のしきい値');
-    fInner.add(params, 'faceAbsPct', 1, 15, 0.5).name('顔の線の直線化（%）');
-    fInner.add(params, 'faceMax', 0, 30, 1).name('顔の線の数（上限）');
+    fInner.add(params, 'faceShadow', 0, 2.5, 0.05).name('頭の陰影のしきい値');
+    fInner.add(params, 'faceAbsPct', 1, 15, 0.5).name('頭の線の直線化（%）');
+    fInner.add(params, 'faceMax', 0, 30, 1).name('頭の線の数（上限）');
     fInner.add(params, 'innerEpsPct', 0.1, 2, 0.05).name('直線化（身長の%）');
     fInner.add(params, 'edgeMinLenPct', 0.5, 20, 0.5).name('最短の線（身長の%）');
     fInner.add(params, 'edgeLow', 5, 200, 1).name('エッジ感度（下）');
