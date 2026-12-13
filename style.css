@@ -142,21 +142,7 @@ body.running #intro {
     fill: var(--paper);
 }
 
-/* 表示中はマウスを動かしたときだけ出す */
-body.running .menu-btn {
-    opacity: 0;
-    pointer-events: none;
-}
-
-body.running.ui-on .menu-btn,
-body.running.menu-open .menu-btn {
-    opacity: 1;
-    pointer-events: auto;
-}
-
-body.running:not(.ui-on):not(.menu-open) {
-    cursor: none;
-}
+/* 三点ボタンは常に表示（隠すのは H か展示モードのときだけ） */
 
 /* ---------------------------------------------------------------- 設定メニュー */
 
@@ -376,12 +362,12 @@ body:not(.running) #recBtn {
 /* 展示モード：何も出さず、カーソルも消す */
 body.ui-hidden .menu-btn,
 body.ui-hidden .menu,
+body.ui-hidden .status-badge,
 body.ui-hidden .lil-gui.autoPlace {
     display: none !important;
 }
 
-body.running.ui-hidden,
-body.exhibit.ui-hidden {
+body.ui-hidden {
     cursor: none;
 }
 
@@ -391,11 +377,6 @@ body.exhibit.ui-hidden .status-badge {
     display: none !important;
 }
 
-/* 展示モード中は、UI を表示していれば三点ボタンを出したままにする */
-body.exhibit:not(.ui-hidden) .menu-btn {
-    opacity: 1;
-    pointer-events: auto;
-}
 
 /* ---------------------------------------------------------------- 状態表示 */
 

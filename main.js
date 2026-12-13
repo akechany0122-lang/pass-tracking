@@ -1825,9 +1825,14 @@ function notify(msg) {
 
 function setExhibit(on) {
     exhibit.on = on;
-    try { localStorage.setItem(EXHIBIT_KEY, on ? '1' : '0'); } catch (e) { }
+    try { localStorage.removeItem(EXHIBIT_KEY); } catch (e) { } // 以前の版で保存した状態を消す（開いたときは必ず UI を表示）
+    if (!on && new URLSearchParams(location.search).has('exhibit')) {
+        const u = new URL(location.href);
+        u.searchParams.delete('exhibit');
+        history.replaceState(null, '', u.toString());
+    }
     document.body.classList.toggle('exhibit', on);
-    toggleUI(on); // 入るときは隠す（H でいつでも表示できる）
+    toggleUI(on); // 展示モードではすべて隠す。出ると UI が戻る
     const btn = document.getElementById('exhibitBtn');
     if (btn) btn.classList.toggle('active', on);
     if (on) {
@@ -2052,11 +2057,11 @@ document.getElementById('recBtn').addEventListener('click', () => { closeMenu();
 document.getElementById('exhibitBtn').addEventListener('click', () => setExhibit(!exhibit.on));
 document.getElementById('uiBtn').addEventListener('click', () => toggleUI(true));
 
-// ?exhibit を付けて開いた、または前回展示モードのまま閉じた → 準備ができ次第、自動で始める
+// 普通に開いたときは UI を表示する。?exhibit を付けて開いたとき（展示用・自動の読み込み直し）だけ、
+// 準備ができ次第、展示モードで自動的に始める
 (function autoExhibit() {
-    let want = new URLSearchParams(location.search).has('exhibit');
-    try { want = want || localStorage.getItem(EXHIBIT_KEY) === '1'; } catch (e) { }
-    if (!want) return;
+    try { localStorage.removeItem(EXHIBIT_KEY); } catch (e) { }
+    if (!new URLSearchParams(location.search).has('exhibit')) return;
     document.body.classList.add('exhibit', 'ui-hidden');
     const wait = () => {
         if (!state.opencvReady) return setTimeout(wait, 300);
