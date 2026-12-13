@@ -70,11 +70,12 @@ const DEFAULTS = {
     edgeInsetPct: 3.5,       // 外側の輪郭からどれだけ内側でエッジを取るか（%）
     // ⑤ 見た目（参考画像20枚の実測：線の太さ＝画面の高さの約1.35%で一定、人物は高さの約83%）
     //   背景は白・線は黒で固定。1人＝1本の線。
-    lineWidthPct: 2.0,     // 線の太さ（全身が映る距離での人物の高さに対する %。距離によらず一定）。
+    lineWidthPct: 2.4,     // 線の太さ（全身が映る距離での人物の高さに対する %。距離によらず一定）。
                            // 参考画像 50 枚の実測：線の太さ ÷ 人物の高さ（頭〜足）= 1.40〜1.64%、中央値 1.56%
     maxLinePct: 5,         // 線の太さの上限（画面の高さに対する %）
     refBodyPct: 83,        // 全身が映る距離での人物の高さ（画面の高さに対する %）。線の太さは、この大きさの人に合わせて一定にする
                            // （前後の位置・近づく／離れるで太さは変えない。参考画像の人物は高さの約83%）
+    farAbstract: 0.2,      // 離れるほど抽象的にする強さ（0 = 離れても全身が映る距離と同じ抽象度）
     nearDetail: 0.7,       // 近づくほど細かく、離れるほど抽象的にする強さ（0 = 距離によらず同じ抽象度、1 = 画面上の細かさが一定）
     abstraction: 1,        // 抽象度（直線化の強さ・まとめる線分の長さにかける倍率）
     minSegPct: 1.1,        // これより短い線分はまとめて、長い直線だけにする（その人の高さに対する %）
@@ -87,7 +88,7 @@ const DEFAULTS = {
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v22';
+const PARAMS_KEY = 'substantially.params.v23';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -489,7 +490,11 @@ function updateTracks(frameMasks) {
 function lineWidthN() { return params.refBodyPct / 100 * params.lineWidthPct / 100; }
 // 近さ（全身が映る距離 = 1、近づくほど大きい）→ 抽象化の基準の大きさにかける倍率。
 // 近づくと 1 より小さくなり（細かく描く）、離れると大きくなる（抽象的に描く）
-function detailFactor(near) { return Math.pow(Math.max(0.2, near), -params.nearDetail); }
+// 離れたときは弱めにする（遠くの人を抽象化しすぎると、人だと分からなくなる）
+function detailFactor(near) {
+    const n = Math.max(0.2, near);
+    return Math.pow(n, n >= 1 ? -params.nearDetail : -params.farAbstract);
+}
 
 function updateScale(track, hPxN, faces, full) {
     const now = performance.now();
@@ -1076,7 +1081,7 @@ function faceFromImage(lm, vw, vh, ax) {
         // 顔の近さ（全身が映る距離で 1）。近づくほど細かく、線の数も多くする
         const nearF = base.faceH / (0.13 * params.refBodyPct / 100);
         const eps = fPx * params.faceAbsPct / 100 * detailFactor(nearF);
-        const faceMax = Math.round(params.faceMax * Math.min(3, Math.max(0.6, Math.pow(nearF, 0.8))));
+        const faceMax = Math.round(params.faceMax * Math.min(3, Math.max(1, Math.pow(nearF, 0.8))));
         const toVideo = ([x, y]) => [(x0 + (x + 0.5) / k) / vw, (y0 + (y + 0.5) / k) / vh];
         const items = [];
         const minLen = fPx * 0.06 * Math.min(1, detailFactor(nearF));
@@ -1154,6 +1159,9 @@ function faceFromImage(lm, vw, vh, ax) {
 
         // 輪郭：頭の中のエッジ（長いものだけ）。陰影の形の縁と重なるエッジは二重になるので捨てる
         const lwPx = lineWidthN() * vh * k; // 描く線の太さ（切り出し画像の px）
+        // 遠くて顔が線の太さに比べて小さいと、顔の中の線は黒く塗りつぶしたようになり、かえって分からなくなる。
+        // そのときは顔の中は描かず、頭の外形だけにする
+        const tinyFace = fPx < lwPx * 6;
         const rim = M(new cv.Mat());
         cv.morphologyEx(dark, rim, cv.MORPH_GRADIENT, getKernel(3));
         cv.dilate(rim, rim, getKernel(oddSize(Math.max(3, lwPx * 2))));
@@ -1280,8 +1288,8 @@ function faceFromImage(lm, vw, vh, ax) {
         }
         items.sort((p, q) => q.len - p.len);
         // 目・鼻・口は前のフレームの線となじませて、ちらつきを抑える
-        for (const it of steadyZones(zoneItems.map(z => ({ ...z, pts: z.pts.map(toVideo) })), base, ax)) feats.push(it);
-        for (const it of items.slice(0, Math.max(0, faceMax - zoneItems.length))) feats.push({ pts: it.pts.map(toVideo), closed: it.closed });
+        if (!tinyFace) for (const it of steadyZones(zoneItems.map(z => ({ ...z, pts: z.pts.map(toVideo) })), base, ax)) feats.push(it);
+        if (!tinyFace) for (const it of items.slice(0, Math.max(0, faceMax - zoneItems.length))) feats.push({ pts: it.pts.map(toVideo), closed: it.closed });
 
         // 頭の範囲（体の内側の線のうち、ここに入るものは使わない）
         const r = cv.boundingRect(head);
@@ -1292,7 +1300,7 @@ function faceFromImage(lm, vw, vh, ax) {
         for (const m of mats) m.delete();
     }
     // 目・口の位置を決めた記号は使わない。取れた線だけを描く
-    return { center: base.center, faceH: base.faceH, feats, box: feats.length ? box : null };
+    return { center: base.center, faceH: base.faceH, feats, box: feats.length || box ? box : null };
 }
 
 // 目・鼻・口を探す「場所」（Face Landmarker の点で囲む範囲）と、その中心。描く形はここから取らない
@@ -1610,10 +1618,27 @@ function trackToFigure(track, w, h, faces) {
     const sN = sPx / h;
     for (const c of fig.contours) {
         c.outer = abstractPts(c.outer, true, ax, sN);
-        c.holes = c.holes.map(hl => abstractPts(hl, true, ax, sN)).filter(hl => hl.length >= 3);
+        // 線の太さで埋まってしまう小さな穴は描かない
+        c.holes = c.holes.map(hl => abstractPts(hl, true, ax, sN)).filter(hl => {
+            if (hl.length < 3) return false;
+            let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+            for (const [x, y] of hl) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+            return Math.min((x1 - x0) * ax, y1 - y0) >= lineWidthN() * 3.5;
+        });
     }
     const reach = hPx * params.edgeInsetPct / 100 * 2.5; // 内側の線を輪郭まで伸ばす最大の長さ（px）
-    fig.lines = selectInner(inner, Math.round(params.innerMax * Math.min(2.5, Math.max(0.5, Math.pow(near, 0.8)))))
+    // 線の太さの 3 倍より短い線は、描くと黒いかたまりになるだけなので描かない（遠くの人ほど効く）
+    const lwN = lineWidthN();
+    inner = inner.filter(it => {
+        let L = 0;
+        for (let k = 1; k < it.pts.length; k++) L += Math.hypot((it.pts[k][0] - it.pts[k - 1][0]) * w / h, it.pts[k][1] - it.pts[k - 1][1]);
+        if (!it.closed) return L >= lwN * 3;
+        // 閉じた小さな形（遠くの人の顔・髪の境目など）は、線の太さで中が埋まって黒い点になるので描かない
+        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+        for (const [x, y] of it.pts) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+        return Math.min((x1 - x0) * w / h, y1 - y0) >= lwN * 3.5;
+    });
+    fig.lines = selectInner(inner, Math.round(params.innerMax * Math.min(2.5, Math.max(0.85, Math.pow(near, 0.8)))))
         .map(it => it.closed ? it : {
             ...it, pts: extendToEdge(it.pts.map(([x, y]) => [x * w, y * h]), binMat.data, w, h, reach).map(([x, y]) => [x / w, y / h]),
         })
@@ -2638,6 +2663,7 @@ function buildGUI() {
     fLook.add(params, 'lineWidthPct', 0.3, 6, 0.05).name('線の太さ（身長の%）');
     fLook.add(params, 'refBodyPct', 30, 100, 1).name('全身が映るときの人の高さ（画面の%）');
     fLook.add(params, 'nearDetail', 0, 1, 0.05).name('近いほど細かく（強さ）');
+    fLook.add(params, 'farAbstract', 0, 1, 0.05).name('遠いほど抽象的に（強さ）');
     fLook.add(params, 'maxLinePct', 1, 20, 0.5).name('線の太さの上限（画面の%）');
     fLook.add(params, 'abstraction', 0.3, 3, 0.05).name('抽象度');
     fLook.add(params, 'minSegPct', 0, 4, 0.05).name('最短の線分（%）');
