@@ -1690,12 +1690,18 @@ function toggleFullscreen() {
     else document.documentElement.requestFullscreen().catch(err => console.error(err));
 }
 
-// H：展示モード（三点ボタンも設定も出さない、カーソルも消す）
-function toggleUI() {
-    document.body.classList.toggle('ui-hidden');
-    if (document.body.classList.contains('ui-hidden')) {
+// H：UI の表示／非表示（非表示のときは三点ボタンも設定も出さず、カーソルも消す）。展示モード中も切り替えられる
+function toggleUI(force) {
+    const hide = typeof force === 'boolean' ? force : !document.body.classList.contains('ui-hidden');
+    document.body.classList.toggle('ui-hidden', hide);
+    const btn = document.getElementById('uiBtn');
+    if (btn) btn.textContent = hide ? 'UIを表示（H）' : 'UIを隠す（H）';
+    if (hide) {
         closeMenu();
         if (gui) gui.hide();
+        if (!exhibit.on) showBadge('UI 非表示（H で表示）', 2000);
+    } else {
+        pokeDock();
     }
 }
 
@@ -1821,7 +1827,7 @@ function setExhibit(on) {
     exhibit.on = on;
     try { localStorage.setItem(EXHIBIT_KEY, on ? '1' : '0'); } catch (e) { }
     document.body.classList.toggle('exhibit', on);
-    document.body.classList.toggle('ui-hidden', on);
+    toggleUI(on); // 入るときは隠す（H でいつでも表示できる）
     const btn = document.getElementById('exhibitBtn');
     if (btn) btn.classList.toggle('active', on);
     if (on) {
@@ -1881,7 +1887,6 @@ setInterval(() => {
     if (!exhibit.on || exhibit.busy || !state.opencvReady) return;
     const now = performance.now();
     if (state.frozen) toggleFreeze(false);
-    document.body.classList.add('ui-hidden');
 
     // カメラ
     const tr = video.srcObject && video.srcObject.getVideoTracks()[0];
@@ -2045,6 +2050,7 @@ window.addEventListener('beforeunload', (e) => {
 
 document.getElementById('recBtn').addEventListener('click', () => { closeMenu(); toggleRecording(); });
 document.getElementById('exhibitBtn').addEventListener('click', () => setExhibit(!exhibit.on));
+document.getElementById('uiBtn').addEventListener('click', () => toggleUI(true));
 
 // ?exhibit を付けて開いた、または前回展示モードのまま閉じた → 準備ができ次第、自動で始める
 (function autoExhibit() {

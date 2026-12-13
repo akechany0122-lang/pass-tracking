@@ -352,6 +352,11 @@ body:not(.running) #recBtn {
     pointer-events: none;
 }
 
+.links {
+    display: flex;
+    justify-content: space-between;
+}
+
 .more {
     align-self: flex-start;
     border: none;
@@ -376,14 +381,20 @@ body.ui-hidden .lil-gui.autoPlace {
 }
 
 body.running.ui-hidden,
-body.exhibit {
+body.exhibit.ui-hidden {
     cursor: none;
 }
 
-/* 展示モード：カメラの付け直し中も白い紙のまま（開始ボタンや状態表示を出さない） */
+/* 展示モード：カメラの付け直し中も白い紙のまま（開始ボタンを出さない）。UI を隠している間は状態表示も出さない */
 body.exhibit #intro,
-body.exhibit .status-badge {
+body.exhibit.ui-hidden .status-badge {
     display: none !important;
+}
+
+/* 展示モード中は、UI を表示していれば三点ボタンを出したままにする */
+body.exhibit:not(.ui-hidden) .menu-btn {
+    opacity: 1;
+    pointer-events: auto;
 }
 
 /* ---------------------------------------------------------------- 状態表示 */
