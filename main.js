@@ -38,6 +38,11 @@ const DEFAULTS = {
     smoothing: 0.4,        // 前フレームとのブレンド率（0 = ブレンドなし）
     shapeFps: 30,
     alternate: true,
+    lineSteady: 0.6,       // 前のフレームと同じ線を、前の位置となじませる割合（ちらつき防止）
+    lineBirth: 3,          // 新しく出てきた線は、このフレーム数続いてから描く（一瞬だけの線を出さない）
+    lineHoldMs: 300,       // 見えなくなった線を、この時間は描き続ける（点滅を防ぐ）
+    snapPct: 1.5,          // 角の位置が前のフレームからこれ以内（人の大きさの %）しか動いていなければ、前の位置に寄せる
+    snapBlend: 0.6,        // 寄せる強さ
     exhibitReloadH: 6,     // 展示モードで、何時間ごとにページを読み込み直すか（0 = しない）       // 骨格と顔の検出を1フレームおきに交互に行い、1フレームの処理を軽くする（動きが滑らかになる）          // パスの形を更新する頻度の上限（処理が間に合う限り毎フレーム）
     // ③ 外側の輪郭
     outerEpsPct: 1.2,      // 直線化の強さ（人物の高さに対する %）
@@ -82,7 +87,7 @@ const DEFAULTS = {
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v20';
+const PARAMS_KEY = 'substantially.params.v21';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -763,6 +768,101 @@ function abstractPts(pts, closed, ax, size) {
     return out;
 }
 
+// ----------------------------------------------------------------------------
+// ちらつき防止：線を前のフレームの線と対応づける
+// ----------------------------------------------------------------------------
+// 内側の線（服の皺・部位の境目・顔の線）は、毎フレーム出たり消えたりすると画面が点滅して見える。
+//   ・前のフレームの近い線と対応づけ、点の位置を前の位置となじませる
+//   ・新しく出てきた線は、数フレーム続いてから描く
+//   ・消えた線は、少しの間そのまま描き続ける（人の動きに合わせて一緒に動かす）
+function steadyLines(track, lines, ax, sN) {
+    const now = performance.now();
+    const c = track.center || { x: 0, y: 0 };
+    const pc = track.lineC || c;
+    const dx = c.x - pc.x, dy = c.y - pc.y;
+    track.lineC = { x: c.x, y: c.y };
+    const tol = Math.max(0.01, sN * 0.05);
+    const a = params.lineSteady;
+    const d = (p, q) => Math.hypot((p[0] - q[0]) * ax, p[1] - q[1]);
+    const mid = (pts) => { let x = 0, y = 0; for (const p of pts) { x += p[0]; y += p[1]; } return [x / pts.length, y / pts.length]; };
+    // 前の線を、人の動いた分だけずらす
+    const prev = (track.lineMem || []).map(m => ({ ...m, pts: m.pts.map(([x, y]) => [x + dx, y + dy]), mid: [m.mid[0] + dx, m.mid[1] + dy] }));
+    const used = new Set();
+    const mem = [];
+    for (const l of lines) {
+        const m = mid(l.pts);
+        let best = null, bd = tol;
+        for (const p of prev) {
+            if (used.has(p) || p.closed !== l.closed || (p.eye || null) !== (l.eye || null)) continue;
+            const dm = d(m, p.mid);
+            if (dm < bd) { bd = dm; best = p; }
+        }
+        let pts = l.pts, age = 1;
+        if (best) {
+            used.add(best);
+            age = best.age + 1;
+            if (best.pts.length === pts.length) {
+                // 開いた線は向きが逆になっていることがあるので、近いほうの向きで混ぜる
+                let ref = best.pts;
+                if (!l.closed && d(pts[0], ref[0]) > d(pts[0], ref[ref.length - 1])) ref = ref.slice().reverse();
+                pts = pts.map((p, i) => [ref[i][0] * a + p[0] * (1 - a), ref[i][1] * a + p[1] * (1 - a)]);
+            }
+        }
+        mem.push({ pts, closed: l.closed, eye: l.eye, mid: mid(pts), age, seen: now });
+    }
+    // 見えなくなった線（十分に続いていたもの）は少しの間残す
+    for (const p of prev) {
+        if (!used.has(p) && p.age >= params.lineBirth && now - p.seen < params.lineHoldMs) mem.push(p);
+    }
+    track.lineMem = mem.slice(0, 120);
+    return mem.filter(m => m.age >= params.lineBirth || m.eye).map(m => ({ pts: m.pts, closed: m.closed, eye: m.eye }));
+}
+
+// 1本の線の角を、前のフレームの近い角に寄せる（輪郭の直線化で角の位置が毎フレーム揺れるのを抑える）
+function snapPath(track, path, ax, sN) {
+    const c = track.center || { x: 0, y: 0 };
+    const pc = track.pathC || c;
+    const dx = c.x - pc.x, dy = c.y - pc.y;
+    track.pathC = { x: c.x, y: c.y };
+    const prev = track.prevPath;
+    const tol = sN * params.snapPct / 100, b = params.snapBlend;
+    let out = path;
+    if (prev && prev.length && b > 0) {
+        // 前の角を格子に入れて、近いものだけを探す
+        const cell = Math.max(tol, 1e-4), grid = new Map();
+        const key = (x, y) => Math.floor(x * ax / cell) + ',' + Math.floor(y / cell);
+        for (const q of prev) {
+            const x = q[0] + dx, y = q[1] + dy, k = key(x, y);
+            if (!grid.has(k)) grid.set(k, []);
+            grid.get(k).push([x, y]);
+        }
+        out = path.map(p => {
+            const gx = Math.floor(p[0] * ax / cell), gy = Math.floor(p[1] / cell);
+            let best = null, bd = tol;
+            for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+                const list = grid.get((gx + i) + ',' + (gy + j));
+                if (!list) continue;
+                for (const q of list) {
+                    const dd = Math.hypot((q[0] - p[0]) * ax, q[1] - p[1]);
+                    if (dd < bd) { bd = dd; best = q; }
+                }
+            }
+            if (!best) return p;
+            const np = [best[0] * b + p[0] * (1 - b), best[1] * b + p[1] * (1 - b)];
+            if (p.eye) np.eye = p.eye;
+            return np;
+        });
+    }
+    // 同じ位置に寄った点が続くと長さ 0 の線分になり、角の向きが不安定になるので除く
+    const ded = [out[0]];
+    for (let k = 1; k < out.length; k++) {
+        const q = ded[ded.length - 1];
+        if (Math.abs(out[k][0] - q[0]) > 1e-6 || Math.abs(out[k][1] - q[1]) > 1e-6) ded.push(out[k]);
+    }
+    track.prevPath = ded;
+    return ded;
+}
+
 // 1人分の輪郭・穴・内側の線・顔のパーツを、1本の連続した線につなぐ。
 // いちばん長い外側の輪郭を土台にし、残りの要素を「いま描いている線のいちばん近い点」から枝分かれさせて差し込む。
 // 枝は、近い点 → 要素（閉じた形は一周、開いた線は往復）→ 近い点に戻る、の順に通る。
@@ -774,13 +874,14 @@ function linkFigure(contours, lines, ax) {
     const elems = [];
     for (const o of outers.slice(1)) elems.push({ pts: o, closed: true });
     for (const c of contours) for (const hole of c.holes) elems.push({ pts: hole, closed: true });
-    for (const l of lines) elems.push({ pts: l.pts, closed: l.closed });
+    for (const l of lines) elems.push({ pts: l.pts, closed: l.closed, eye: l.eye });
     const d2 = (p, q) => ((p[0] - q[0]) * ax) ** 2 + (p[1] - q[1]) ** 2;
 
     // 各要素について、線上のいちばん近い点を覚えておき、線が伸びたら新しい点とだけ比べる
     const check = (el, pts) => {
         const cand = el.closed ? el.pts.map((_, k) => k) : [0, el.pts.length - 1];
         for (const p of pts) {
+            if (el.eye && p.eye && p.eye !== el.eye) continue; // 右目と左目を直接つながない（1本の線に見えないように）
             for (const vi of cand) {
                 const v = d2(p, el.pts[vi]);
                 if (v < el.d) { el.d = v; el.at = p; el.vi = vi; }
@@ -803,6 +904,7 @@ function linkFigure(contours, lines, ax) {
             const fwd = el.vi === 0 ? el.pts : el.pts.slice().reverse();
             seq = fwd.concat(fwd.slice(0, -1).reverse()).map(q => q.slice()); // 往復（同じ線をなぞって戻る）
         }
+        if (el.eye) for (const q of seq) q.eye = el.eye;
         seq.push(el.at.slice());
         path.splice(i + 1, 0, ...seq);
         for (const other of elems) check(other, seq);
@@ -1082,17 +1184,17 @@ function faceFromImage(lm, vw, vh, ax) {
                 // 目：暗い形の「上の縁」（上まぶた）を折れ線で取る。まぶたの反り・目じりの上がり下がりがそのまま出る。
                 // さらに、その中でいちばん暗い形（黒目）があれば、まぶたから下へ短い線を引く。
                 // 黒目の位置（視線）と高さ（目の開き）は映像の陰影から取るので、人や表情ごとに変わる
-                const lid = upperLid(best, fPx * 0.02);
+                const lid = upperLid(best, fPx * 0.02 * detailFactor(nearF));
                 if (lid) {
                     let a0 = lid[0], a2 = lid[lid.length - 1];
-                    const L = Math.hypot(a2[0] - a0[0], a2[1] - a0[1]), need = lwPx * 2.2;
+                    const L = Math.hypot(a2[0] - a0[0], a2[1] - a0[1]), need = lwPx * 1.6;
                     if (L > 0 && L < need) {
                         const ex = (a2[0] - a0[0]) / L * (need - L) / 2, ey = (a2[1] - a0[1]) / L * (need - L) / 2;
                         lid[0] = [a0[0] - ex, a0[1] - ey]; lid[lid.length - 1] = [a2[0] + ex, a2[1] + ey];
                     }
-                    zoneItems.push({ zone: z.name, pts: lid, closed: false });
+                    zoneItems.push({ zone: z.name, pts: lid, closed: false, eye: z.name });
                     const iris = irisTick(roi, zm.data64F[0], zs.data64F[0], best, rx, ry, lid, lwPx, fPx);
-                    if (iris) zoneItems.push({ zone: z.name + 'i', pts: iris, closed: false });
+                    if (iris) zoneItems.push({ zone: z.name + 'i', pts: iris, closed: false, eye: z.name });
                     continue;
                 }
             }
@@ -1181,7 +1283,7 @@ function steadyZones(zones, base, ax) {
             rel = rel.map((p, i) => [prev.rel[i][0] * a + p[0] * (1 - a), prev.rel[i][1] * a + p[1] * (1 - a)]);
         }
         store[z.zone] = { rel, closed: z.closed };
-        out.push({ pts: rel.map(toAbs), closed: z.closed });
+        out.push({ pts: rel.map(toAbs), closed: z.closed, eye: z.eye });
     }
     if (mem) faceMemory.splice(faceMemory.indexOf(mem), 1);
     faceMemory.push({ cx, cy, at: now, zones: store });
@@ -1292,20 +1394,35 @@ function irisTick(roi, mean, sd, eyeShape, rx, ry, lid, lwPx, fPx) {
         }
         if (!best) return null;
         const r = cv.boundingRect(best);
+        const blob = contourPoints(best).map(([x, y]) => [x + rx, y + ry]);
         best.delete();
         // 横に広すぎる形は黒目ではなく、まぶたの影
-        if (r.width > r.height * 2.6) return null;
-        const ix = rx + r.x + r.width / 2, bottom = ry + r.y + r.height;
-        // まぶたの線の上で、黒目の真上の高さ
-        let ty = null;
-        for (let k = 1; k < lid.length; k++) {
-            const [x0, y0] = lid[k - 1], [x1, y1] = lid[k];
-            if ((ix - x0) * (ix - x1) <= 0 && x1 !== x0) { ty = y0 + (y1 - y0) * (ix - x0) / (x1 - x0); break; }
+        if (r.width > r.height * 3.2) return null;
+        // まぶたの線の、ある x での高さ
+        const lidY = (x) => {
+            for (let k = 1; k < lid.length; k++) {
+                const [x0, y0] = lid[k - 1], [x1, y1] = lid[k];
+                if ((x - x0) * (x - x1) <= 0 && x1 !== x0) return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+            }
+            return null;
+        };
+        const bx0 = rx + r.x, bx1 = rx + r.x + r.width;
+        const t0 = lidY(bx0), t1 = lidY(bx1);
+        if (t0 == null || t1 == null) return null;
+        // 黒目の下半分の縁を、左から右へ 5 つに区切って取る（黒目の大きさ・形・位置がそのまま出る）
+        const NB = 5, low = new Array(NB).fill(-Infinity);
+        for (const [x, y] of blob) {
+            const b = Math.min(NB - 1, Math.max(0, Math.floor((x - bx0) / Math.max(1, r.width) * NB)));
+            if (y > low[b]) low[b] = y;
         }
-        if (ty == null) return null;
-        let by = bottom;
-        if (by - ty < lwPx * 1.1) return null; // 目を細めている・閉じている → まぶたの線だけ
-        return [[ix, ty], [ix, by]];
+        const pts = [[bx0, t0]];
+        for (let b = 0; b < NB; b++) if (low[b] > -Infinity) pts.push([bx0 + (b + 0.5) / NB * r.width, low[b]]);
+        pts.push([bx1, t1]);
+        const depth = Math.max(...pts.map(([x, y]) => y - (lidY(x) ?? y)));
+        if (depth < lwPx * 0.9) return null; // 目を細めている・閉じている → まぶたの線だけ
+        let out = simplifyOpen(pts, Math.max(1, r.height * 0.12)), e = Math.max(1, r.height * 0.12);
+        for (let t = 0; out.length > 5 && t < 8; t++) { e *= 1.5; out = simplifyOpen(pts, e); }
+        return out;
     } catch (e) {
         return null;
     } finally {
@@ -1457,7 +1574,9 @@ function trackToFigure(track, w, h, faces) {
         .map(({ pts, closed }) => ({ pts: abstractPts(pts, closed, ax, sN), closed }))
         .filter(l => l.pts.length >= 2);
     for (const fc of myFaces) fig.lines.push(...fc.feats); // 目・眉・鼻・口（細かいので抽象化しすぎない）
-    const path = linkFigure(fig.contours.filter(c => c.outer.length >= 3), fig.lines, ax);
+    fig.lines = steadyLines(track, fig.lines, ax, sN);
+    let path = linkFigure(fig.contours.filter(c => c.outer.length >= 3), fig.lines, ax);
+    if (path) path = snapPath(track, path, ax, sN);
     if (!path) return null;
     return { h: fig.h, scale, path, parts: fig.contours.reduce((m, c) => m + 1 + c.holes.length, 0) + fig.lines.length };
 }
@@ -2442,6 +2561,11 @@ function buildGUI() {
     fInner.add(params, 'faceFeatures').name('目・眉・鼻・口').onChange(onModelChange);
     fInner.add(params, 'faceZoneK', 0, 2, 0.05).name('目・鼻・口の暗さのしきい値');
     fInner.add(params, 'faceSteady', 0, 0.9, 0.05).name('目・鼻・口のちらつき抑え');
+    fInner.add(params, 'lineSteady', 0, 0.9, 0.05).name('線のちらつき抑え');
+    fInner.add(params, 'lineBirth', 1, 10, 1).name('新しい線を描くまでのフレーム数');
+    fInner.add(params, 'lineHoldMs', 0, 1000, 50).name('消えた線を残す時間（ms）');
+    fInner.add(params, 'snapPct', 0, 5, 0.1).name('角を前の位置に寄せる範囲（%）');
+    fInner.add(params, 'snapBlend', 0, 0.9, 0.05).name('角を寄せる強さ');
     fInner.add(params, 'eyeLineRatio', 0, 5, 0.1).name('細長い形を線にする比（0で囲む）');
     fInner.add(params, 'faceLocal', 1, 25, 0.5).name('顔の細かな陰影（小さいほど多い）');
     fInner.add(params, 'faceShadow', 0, 2.5, 0.05).name('頭の陰影のしきい値');
