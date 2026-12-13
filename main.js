@@ -47,17 +47,19 @@ const DEFAULTS = {
     // ④ 内側の線
     showParts: true,       // 部位の境目（髪・顔・手・持ち物の多角形）
     showEdges: true,       // 人物の内側のエッジ（服の境目・靴など）
-    innerMax: 30,          // 1人あたりの内側の線の上限
+    innerMax: 16,          // 1人あたりの内側の線の上限
     faceFeatures: true,    // 目・眉・鼻・口（Face Landmarker）
     faceShadow: 1.1,       // 陰影とみなす暗さ（顔の平均から標準偏差の何倍暗いか）
     faceLocal: 7,          // 局所的な陰影とみなす暗さ（まわりより何段暗いか。小さいほど細かく拾う）
     faceAbsPct: 7,         // 顔の線の直線化（顔の大きさに対する %）。参考画像の顔は短い直線が数本だけ
-    faceMax: 7,            // 頭（髪＋顔）の中の線の上限
+    faceMax: 5,            // 頭（髪＋顔）の中の線の上限
     eyeLineRatio: 1.4,
     faceZoneK: 0.7,        // 目・鼻・口の辺りで、まわりより暗いとみなす度合い（辺りの平均から標準偏差の何倍暗いか）
     faceSteady: 0.5,       // 目・鼻・口の線を前のフレームとなじませる割合（0 = なじませない）     // 顔の中で、長さが幅のこの倍以上の暗い形は1本の直線で表す（0 で囲む）
-    innerEpsPct: 0.9,      // 内側の線の直線化（人物の高さに対する %）
-    edgeMinLenPct: 8,      // これより短いエッジは捨てる（人物の高さに対する %）
+    innerEpsPct: 1.6,      // 内側の線の直線化（人物の高さに対する %）
+    linePts: 3,            // 内側の線1本あたりの点の数の上限（2 = 1本の直線、3 = 1回だけ折れる）
+    straightMin: 0.65,     // ジグザグの線を捨てる度合い（両端の距離 ÷ 線の長さ がこれより小さい線は描かない）
+    edgeMinLenPct: 11,     // これより短いエッジは捨てる（人物の高さに対する %）
     edgeLow: 40,           // Canny のしきい値
     edgeHigh: 110,
     edgeInsetPct: 3.5,       // 外側の輪郭からどれだけ内側でエッジを取るか（%）
@@ -77,7 +79,7 @@ const DEFAULTS = {
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v18';
+const PARAMS_KEY = 'substantially.params.v19';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -570,6 +572,20 @@ function simplifyOpen(pts, eps) {
     return pts.filter((_, i) => keep[i]);
 }
 
+// 内側の線を「シンプルな直線」に整える：ジグザグの線は捨て、点の数を上限まで減らす。
+// 点列はピクセル座標（開いた線）。捨てるときは null
+function tidyLine(seg, eps, maxPts = params.linePts) {
+    if (seg.length < 2) return null;
+    let path = 0;
+    for (let j = 1; j < seg.length; j++) path += Math.hypot(seg[j][0] - seg[j - 1][0], seg[j][1] - seg[j - 1][1]);
+    const a = seg[0], b = seg[seg.length - 1];
+    const chord = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (!(path > 0) || chord / path < params.straightMin) return null; // ガタガタ・行き来する線
+    let pts = simplifyOpen(seg, eps), e = eps;
+    for (let t = 0; pts.length > maxPts && t < 12; t++) { e *= 1.5; pts = simplifyOpen(seg, e); }
+    return pts.length >= 2 ? pts : null;
+}
+
 function contourPoints(c) {
     const d = c.data32S, n = c.rows, pts = new Array(n);
     for (let j = 0; j < n; j++) pts[j] = [d[j * 2], d[j * 2 + 1]];
@@ -621,8 +637,8 @@ function classParts(w, h, hPx, sPx) {
                 let run = [];
                 const flush = () => {
                     if (run.length >= Math.max(3, minLen)) {
-                        const pts = simplifyOpen(run, eps);
-                        if (pts.length >= 2) out.push({
+                        const pts = tidyLine(run, eps);
+                        if (pts) out.push({
                             pts: pts.map(([x, y]) => [(x + 0.5) / w, (y + 0.5) / h]),
                             closed: false, len: run.length, face, part: true,
                         });
@@ -662,8 +678,8 @@ function edgeLines(w, h, hPx, sPx) {
         const closed = area > perim; // 本当に輪になっている線（往復ではない）
         let pts, len;
         if (closed) {
-            const p = approxPoly(ct, eps, 1, 1);
-            pts = p ? p.map(([x, y]) => [x - 0.5, y - 0.5]) : null;
+            const p = approxPoly(ct, eps * 1.5, 1, 1);
+            pts = p && p.length <= 6 ? p.map(([x, y]) => [x - 0.5, y - 0.5]) : null; // 角の多い輪はガタガタに見えるので描かない
             len = perim;
         } else {
             // 細い線の輪郭は行って戻る形なので、端から端までの片道だけにする
@@ -674,7 +690,7 @@ function edgeLines(w, h, hPx, sPx) {
             for (let j = 0; j < all.length; j++) { const v = d2(all[j], all[a]); if (v > best) { best = v; b = j; } }
             const seg = [];
             for (let j = a; ; j = (j + 1) % all.length) { seg.push(all[j]); if (j === b) break; }
-            pts = simplifyOpen(seg, eps);
+            pts = tidyLine(seg, eps);
             len = perim / 2;
         }
         ct.delete();
@@ -960,13 +976,23 @@ function faceFromImage(lm, vw, vh, ax) {
             // どれが目かは決めず、形が細長いかどうかだけで決める
             const line = centerLine(raw, oval.data, params.eyeLineRatio);
             if (line) {
-                const pts = simplifyOpen(line, eps);
-                if (pts.length >= 2) items.push({ pts, closed: false, len: cv.arcLength(c, true) });
+                const pts = tidyLine(line, eps);
+                if (pts) items.push({ pts, closed: false, len: cv.arcLength(c, true) });
                 continue;
             }
             for (const r of runsOf(raw, true, cv.arcLength(c, true))) {
-                const pts = r.closed ? simplifyClosed(r.pts, eps) : simplifyOpen(r.pts, eps);
-                if (pts.length >= (r.closed ? 3 : 2)) items.push({ pts, closed: r.closed, len: r.len });
+                let pts;
+                if (r.closed) {
+                    // 閉じた形も角の数を抑える（多いとガタガタに見える）
+                    let e = eps;
+                    pts = simplifyClosed(r.pts, e);
+                    for (let t = 0; pts.length > 5 && t < 8; t++) { e *= 1.4; pts = simplifyClosed(r.pts, e); }
+                    if (pts.length < 3) continue;
+                } else {
+                    pts = tidyLine(r.pts, eps);
+                    if (!pts) continue;
+                }
+                items.push({ pts, closed: r.closed, len: r.len });
             }
         }
 
@@ -996,8 +1022,8 @@ function faceFromImage(lm, vw, vh, ax) {
             let onRim = 0;
             for (const [x, y] of seg) if (rd[y * FS + x]) onRim++;
             if (onRim > seg.length * 0.5) continue;
-            const pts = simplifyOpen(seg, eps);
-            if (pts.length >= 2) items.push({ pts, closed: false, len: len * 0.7 }); // 陰影の形を優先
+            const pts = tidyLine(seg, eps);
+            if (pts) items.push({ pts, closed: false, len: len * 0.7 }); // 陰影の形を優先
         }
 
         // 目・鼻・口：その辺り（顔の点で場所だけ決める）の中で、まわりより暗い形を探して描く。
@@ -1040,6 +1066,24 @@ function faceFromImage(lm, vw, vh, ax) {
                 if (score > bestScore) { bestScore = score; best = pts; }
             }
             if (!best) continue;
+            if (z.eye) {
+                // 目：暗い形の「上の縁」（上まぶた）を折れ線で取る。まぶたの反り・目じりの上がり下がりがそのまま出る。
+                // さらに、その中でいちばん暗い形（黒目）があれば、まぶたから下へ短い線を引く。
+                // 黒目の位置（視線）と高さ（目の開き）は映像の陰影から取るので、人や表情ごとに変わる
+                const lid = upperLid(best, fPx * 0.02);
+                if (lid) {
+                    let a0 = lid[0], a2 = lid[lid.length - 1];
+                    const L = Math.hypot(a2[0] - a0[0], a2[1] - a0[1]), need = lwPx * 2.2;
+                    if (L > 0 && L < need) {
+                        const ex = (a2[0] - a0[0]) / L * (need - L) / 2, ey = (a2[1] - a0[1]) / L * (need - L) / 2;
+                        lid[0] = [a0[0] - ex, a0[1] - ey]; lid[lid.length - 1] = [a2[0] + ex, a2[1] + ey];
+                    }
+                    zoneItems.push({ zone: z.name, pts: lid, closed: false });
+                    const iris = irisTick(roi, zm.data64F[0], zs.data64F[0], best, rx, ry, lid, lwPx, fPx);
+                    if (iris) zoneItems.push({ zone: z.name + 'i', pts: iris, closed: false });
+                    continue;
+                }
+            }
             const line = centerLine(best, null, params.eyeLineRatio);
             if (line) {
                 // ほぼ直線の 3 点（両端と中ほど）。目じり・口角の上がり下がりは中ほどの折れで出る
@@ -1097,8 +1141,8 @@ function faceFromImage(lm, vw, vh, ax) {
 
 // 目・鼻・口を探す「場所」（Face Landmarker の点で囲む範囲）と、その中心。描く形はここから取らない
 const FACE_ZONES = [
-    { name: 'eyeR', idx: [33, 133, 159, 145, 160, 144], c: [33, 133, 159, 145] },
-    { name: 'eyeL', idx: [362, 263, 386, 374, 387, 373], c: [362, 263, 386, 374] },
+    { name: 'eyeR', eye: true, idx: [33, 133, 159, 145, 160, 144], c: [33, 133, 159, 145] },
+    { name: 'eyeL', eye: true, idx: [362, 263, 386, 374, 387, 373], c: [362, 263, 386, 374] },
     { name: 'nose', idx: [4, 98, 327, 2, 48, 278], c: [2, 98, 327] },
     { name: 'mouth', idx: [61, 291, 0, 17, 37, 267, 84, 314], c: [13, 14] },
 ];
@@ -1169,6 +1213,92 @@ function centerLine(raw, ovalData, ratio) {
     for (let b = 0; b < NB; b++) if (cnt[b]) out.push(toXY([u0 + (b + 0.5) / NB * (u1 - u0), sum[b] / cnt[b]]));
     out.push(toXY(end(u1)));
     return out;
+}
+
+// 暗い形の上の縁（上まぶた）を、長い向きに沿った折れ線（2〜4点）で返す。座標は切り出し画像の px
+function upperLid(raw, eps) {
+    if (raw.length < 6) return null;
+    let mx = 0, my = 0;
+    for (const [x, y] of raw) { mx += x; my += y; }
+    mx /= raw.length; my /= raw.length;
+    let sxx = 0, syy = 0, sxy = 0;
+    for (const [x, y] of raw) { const dx = x - mx, dy = y - my; sxx += dx * dx; syy += dy * dy; sxy += dx * dy; }
+    let th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+    if (Math.abs(th) > Math.PI / 4) th = 0; // 縦長の形（まつ毛の影など）は横向きとして扱う
+    const ux = Math.cos(th), uy = Math.sin(th); // ux > 0：右向き。v は下向きが正
+    let u0 = Infinity, u1 = -Infinity;
+    const uv = raw.map(([x, y]) => {
+        const u = (x - mx) * ux + (y - my) * uy, v = -(x - mx) * uy + (y - my) * ux;
+        if (u < u0) u0 = u; if (u > u1) u1 = u;
+        return [u, v];
+    });
+    if (!(u1 - u0 > 2)) return null;
+    const NB = 6, top = new Array(NB).fill(Infinity);
+    for (const [u, v] of uv) {
+        const b = Math.min(NB - 1, Math.floor((u - u0) / (u1 - u0) * NB));
+        if (v < top[b]) top[b] = v;
+    }
+    const toXY = ([u, v]) => [mx + u * ux - v * uy, my + u * uy + v * ux];
+    const pts = [];
+    for (let b = 0; b < NB; b++) if (top[b] < Infinity) pts.push(toXY([u0 + (b + 0.5) / NB * (u1 - u0), top[b]]));
+    if (pts.length < 2) return null;
+    // 両端は目じり・目がしら（いちばん外側）まで伸ばす
+    const e0 = toXY([u0, top[0] < Infinity ? top[0] : 0]), e1 = toXY([u1, top[NB - 1] < Infinity ? top[NB - 1] : 0]);
+    pts[0] = e0; pts[pts.length - 1] = e1;
+    let out = simplifyOpen(pts, eps), e = eps;
+    for (let t = 0; out.length > 4 && t < 8; t++) { e *= 1.5; out = simplifyOpen(pts, e); }
+    return out;
+}
+
+// 目の辺りでいちばん暗い形（黒目・瞳）を探し、上まぶたから黒目の下の縁までの短い線を返す。なければ null
+function irisTick(roi, mean, sd, eyeShape, rx, ry, lid, lwPx, fPx) {
+    const mats = [];
+    try {
+        const b = new cv.Mat(); mats.push(b);
+        cv.threshold(roi, b, mean - 1.5 * sd, 255, cv.THRESH_BINARY_INV);
+        // 目の形の中だけ
+        const m = cv.Mat.zeros(roi.rows, roi.cols, cv.CV_8UC1); mats.push(m);
+        const flat = [];
+        for (const [x, y] of eyeShape) flat.push(Math.round(x - rx), Math.round(y - ry));
+        const poly = cv.matFromArray(eyeShape.length, 1, cv.CV_32SC2, flat); mats.push(poly);
+        const pv = new cv.MatVector(); mats.push(pv);
+        pv.push_back(poly);
+        cv.fillPoly(m, pv, new cv.Scalar(255));
+        cv.bitwise_and(b, m, b);
+        // まつ毛の細い線を消して、太いかたまり（黒目）だけを残す
+        let ey0 = Infinity, ey1 = -Infinity;
+        for (const [, y] of eyeShape) { if (y < ey0) ey0 = y; if (y > ey1) ey1 = y; }
+        const ks = oddSize(Math.max(3, (ey1 - ey0) * 0.35));
+        if (ks) cv.morphologyEx(b, b, cv.MORPH_OPEN, getKernel(ks));
+        const cs = new cv.MatVector(), hi = new cv.Mat(); mats.push(cs, hi);
+        cv.findContours(b, cs, hi, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+        let best = null, bestA = fPx * fPx * 0.0008;
+        for (let i = 0; i < cs.size(); i++) {
+            const c = cs.get(i);
+            const a = Math.abs(cv.contourArea(c));
+            if (a > bestA) { bestA = a; if (best) best.delete(); best = c; } else c.delete();
+        }
+        if (!best) return null;
+        const r = cv.boundingRect(best);
+        best.delete();
+        // 横に広すぎる形は黒目ではなく、まぶたの影
+        if (r.width > r.height * 2.6) return null;
+        const ix = rx + r.x + r.width / 2, bottom = ry + r.y + r.height;
+        // まぶたの線の上で、黒目の真上の高さ
+        let ty = null;
+        for (let k = 1; k < lid.length; k++) {
+            const [x0, y0] = lid[k - 1], [x1, y1] = lid[k];
+            if ((ix - x0) * (ix - x1) <= 0 && x1 !== x0) { ty = y0 + (y1 - y0) * (ix - x0) / (x1 - x0); break; }
+        }
+        if (ty == null) return null;
+        let by = bottom;
+        if (by - ty < lwPx * 1.1) return null; // 目を細めている・閉じている → まぶたの線だけ
+        return [[ix, ty], [ix, by]];
+    } catch (e) {
+        return null;
+    } finally {
+        for (const m of mats) m.delete();
+    }
 }
 
 // 閉じた点列を直線化する（approxPolyDP）
@@ -2301,7 +2431,9 @@ function buildGUI() {
     fInner.add(params, 'faceShadow', 0, 2.5, 0.05).name('頭の陰影のしきい値');
     fInner.add(params, 'faceAbsPct', 1, 15, 0.5).name('頭の線の直線化（%）');
     fInner.add(params, 'faceMax', 0, 30, 1).name('頭の線の数（上限）');
-    fInner.add(params, 'innerEpsPct', 0.1, 2, 0.05).name('直線化（身長の%）');
+    fInner.add(params, 'innerEpsPct', 0.1, 4, 0.05).name('直線化（身長の%）');
+    fInner.add(params, 'linePts', 2, 8, 1).name('1本の線の点の数（上限）');
+    fInner.add(params, 'straightMin', 0, 0.95, 0.05).name('ジグザグの線を捨てる度合い');
     fInner.add(params, 'edgeMinLenPct', 0.5, 20, 0.5).name('最短の線（身長の%）');
     fInner.add(params, 'edgeLow', 5, 200, 1).name('エッジ感度（下）');
     fInner.add(params, 'edgeHigh', 10, 400, 1).name('エッジ感度（上）');
