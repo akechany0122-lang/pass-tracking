@@ -232,7 +232,7 @@ async function ensureModels() {
                     baseOptions: { modelAssetPath: MODEL_URLS.multiclass },
                     runningMode: 'VIDEO',
                     outputConfidenceMasks: true,
-                    outputCategoryMask: false,
+                    outputCategoryMask: true,
                 });
         }
         if (needsPose() && (!poseLandmarker || poseModelLoaded !== params.poseModel)) {
@@ -351,7 +351,7 @@ function composeHybrid(fg, people, w, h) {
     const ASSIGN = 0.3;
     const { map, count } = labelComponents(fg, thr, w, h);
     const votes = new Float32Array((count + 1) * K);
-    const out = people.map(p => ({ anchor: p.anchor, mask: new Float32Array(n) }));
+    const out = people.map(p => ({ anchor: p.anchor, lm: p.lm, mask: new Float32Array(n) }));
     const assigned = new Uint8Array(n);
     for (let i = 0; i < n; i++) {
         const f = fg[i], lab = map[i];
@@ -397,20 +397,35 @@ function composeHybrid(fg, people, w, h) {
     return out;
 }
 
-// 前フレームの人と対応づけて、マスクをブレンド（ちらつき防止）
+// マスクの重心（0〜1）。人の対応づけに使う（骨格が取れたフレームと取れないフレームで基準が変わらないように）
+function centroidOf(mask, w, h) {
+    const thr = params.threshold;
+    let sx = 0, sy = 0, n = 0;
+    for (let y = 0, i = 0; y < h; y += 2, i = y * w) {
+        for (let x = 0; x < w; x += 2, i += 2) {
+            if (mask[i] >= thr) { sx += x; sy += y; n++; }
+        }
+    }
+    return n ? { x: sx / n / w, y: sy / n / h, n } : null;
+}
+
+// 前フレームの人と対応づけて、マスクをブレンド（ちらつき防止）。
+// 見失った人の「大きさ」（線の太さ・抽象度の基準）は少しの間覚えておき、近くに現れた人に引き継ぐ
+// （骨格や顔が一瞬取れなかっただけで、線の太さや抽象度が変わらないように）
 let nextTrackId = 1;
+let lostTracks = [];
 function updateTracks(frameMasks) {
     const a = params.smoothing;
     const used = new Set();
     const next = [];
+    const now = performance.now();
     for (const fm of frameMasks) {
+        const c = centroidOf(fm.mask, procW, procH);
+        if (!c) continue;
         let best = null, bestD = Infinity;
         for (const t of tracks) {
-            if (used.has(t) || t.mask.length !== fm.mask.length) continue;
-            let d;
-            if (!fm.anchor && !t.anchor) d = 0;
-            else if (!fm.anchor || !t.anchor) d = Infinity;
-            else d = Math.hypot(fm.anchor.x - t.anchor.x, fm.anchor.y - t.anchor.y);
+            if (used.has(t) || t.mask.length !== fm.mask.length || !t.center) continue;
+            const d = Math.hypot(c.x - t.center.x, c.y - t.center.y);
             if (d < bestD) { bestD = d; best = t; }
         }
         if (best && bestD <= 0.25) {
@@ -418,10 +433,23 @@ function updateTracks(frameMasks) {
             const m = best.mask, cur = fm.mask;
             for (let i = 0; i < m.length; i++) m[i] = m[i] * a + cur[i] * (1 - a);
             best.anchor = fm.anchor;
+            best.lm = fm.lm || null;
+            best.center = c;
             best.missing = 0;
             next.push(best);
         } else {
-            next.push({ id: nextTrackId++, mask: fm.mask, anchor: fm.anchor, missing: 0 });
+            const t = { id: nextTrackId++, mask: fm.mask, anchor: fm.anchor, lm: fm.lm || null, center: c, missing: 0 };
+            // 2 秒以内に見失った近くの人の大きさを引き継ぐ
+            let li = -1, ld = 0.3;
+            lostTracks.forEach((o, k) => {
+                const d = Math.hypot(c.x - o.center.x, c.y - o.center.y);
+                if (now - o.at < 2000 && d < ld) { ld = d; li = k; }
+            });
+            if (li >= 0) {
+                const o = lostTracks.splice(li, 1)[0];
+                Object.assign(t, { scale: o.scale, hist: o.hist, faceEst: o.faceEst, faceAt: o.faceAt, torsoEst: o.torsoEst, torsoAt: o.torsoAt });
+            }
+            next.push(t);
         }
     }
     // 見失った人は数フレームかけてフェードアウト
@@ -432,9 +460,47 @@ function updateTracks(frameMasks) {
             const m = t.mask;
             for (let i = 0; i < m.length; i++) m[i] *= a;
             next.push(t);
+        } else if (t.scale && t.center) {
+            lostTracks.push({ center: t.center, at: now, scale: t.scale, hist: t.hist, faceEst: t.faceEst, faceAt: t.faceAt, torsoEst: t.torsoEst, torsoAt: t.torsoAt });
         }
     }
+    lostTracks = lostTracks.filter(o => now - o.at < 2000).slice(-8);
     tracks = next;
+}
+
+// 人の「大きさ」（全身の高さの見積もり。画面の高さ＝1）を安定させる。
+// 見積もりは 3 つ：マスクの高さ／顔の大きさ（額〜あご ≒ 身長の 13%）／胴の長さ（肩〜腰 ≒ 身長の 30%）。
+// 顔や骨格が一瞬取れなくても 3 秒は前の値を使い、直近 9 回の中央値をとり、
+// 4% 未満の変化は無視して、ゆっくり追いかける（線の太さ・抽象度が急に変わらない）
+function updateScale(track, hPxN, faces) {
+    const now = performance.now();
+    let est = hPxN;
+    let fEst = 0;
+    for (const fc of faces) fEst = Math.max(fEst, fc.faceH / 0.13);
+    if (fEst) { track.faceEst = fEst; track.faceAt = now; }
+    else if (track.faceEst && now - track.faceAt < 3000) fEst = track.faceEst;
+    let tEst = 0;
+    const lm = track.lm;
+    if (lm && lm[11] && lm[12] && lm[23] && lm[24]) {
+        const ax = state.vw && state.vh ? state.vw / state.vh : 16 / 9;
+        const vis = (p) => p.visibility === undefined || p.visibility > 0.5;
+        if (vis(lm[11]) && vis(lm[12]) && vis(lm[23]) && vis(lm[24])) {
+            const sx = (lm[11].x + lm[12].x) / 2, sy = (lm[11].y + lm[12].y) / 2;
+            const hx = (lm[23].x + lm[24].x) / 2, hy = (lm[23].y + lm[24].y) / 2;
+            tEst = Math.hypot((sx - hx) * ax, sy - hy) / 0.3;
+        }
+    }
+    if (tEst) { track.torsoEst = tEst; track.torsoAt = now; }
+    else if (track.torsoEst && now - track.torsoAt < 3000) tEst = track.torsoEst;
+    est = Math.max(est, fEst, tEst);
+
+    const hist = track.hist || (track.hist = []);
+    hist.push(est);
+    if (hist.length > 9) hist.shift();
+    const med = hist.slice().sort((p, q) => p - q)[hist.length >> 1];
+    if (!track.scale) track.scale = med;
+    else if (Math.abs(med / track.scale - 1) > 0.04) track.scale += (med - track.scale) * 0.12;
+    return track.scale;
 }
 // ----------------------------------------------------------------------------
 // ②〜⑤ Mask → 直線の多角形（外側の輪郭・中抜き・内側の線）
@@ -446,6 +512,7 @@ const PART_CLASSES = [CLS.hair, CLS.face, CLS.body, CLS.others]; // 髪・顔・
 
 let classConf = null;   // クラスごとの確率（時間方向に平滑化）
 let classMap = null;    // 画素ごとのクラス
+let prevCat = null;     // 前フレームのクラス（ちらつき防止）
 let edgesReady = false;
 
 function allocMats(w, h) {
@@ -1065,10 +1132,7 @@ function trackToFigure(track, w, h, faces) {
     // 人の「大きさ」（全身の高さの見積もり。画面の高さ＝1）。
     // 画面に近づいて体が画面からはみ出しても、顔の大きさから全身の高さを見積もる
     // （額〜あごは身長の約13%）。線の太さ・抽象度はこれに比例させ、見た目の比率を一定にする
-    let est = hPx / h;
-    for (const fc of myFaces) est = Math.max(est, fc.faceH / 0.13);
-    track.scale = track.scale ? track.scale * 0.75 + est * 0.25 : est;
-    const scale = track.scale;
+    const scale = updateScale(track, hPx / h, myFaces);
     const sPx = Math.min(scale * h, hPx * 3); // 直線化の基準（極端な値にならないよう上限）
 
     // ③ 外側の輪郭と内側の穴（RETR_CCOMP）→ ④ 直線化 → ⑤ 小さな輪郭を捨てる
@@ -1167,39 +1231,34 @@ function processFrame() {
     const a = params.smoothing;
 
     // ① 切り抜き
+    // GPU からの読み出しが重いので、読み出すのは「背景の確率」と「画素ごとのクラス」の 2 枚だけにする
+    // （以前は 6 クラス分の確率を全部読み出していた。1 フレームあたり約 25ms 軽くなる）
     let fg = null;
     const people = [];
     if (needsSegmenter()) {
         segmenter.segmentForVideo(procCanvas, ts, (res) => {
             const masks = res.confidenceMasks;
             if (!masks || !masks.length) return;
-            const arrs = masks.map(m => resizeFloat(m.getAsFloat32Array(), m.width, m.height, w, h));
+            const bg = resizeFloat(masks[0].getAsFloat32Array(), masks[0].width, masks[0].height, w, h);
             // 0 = background。1 - background = 人物（髪・肌・服・アクセサリー）
-            fg = new Float32Array(arrs[0].length);
-            for (let i = 0; i < fg.length; i++) fg[i] = 1 - arrs[0][i];
-            if (!classConf || classConf.length !== arrs.length) classConf = arrs;
-            else {
-                for (let k = 0; k < arrs.length; k++) {
-                    const cc = classConf[k], cur = arrs[k];
-                    for (let i = 0; i < cc.length; i++) cc[i] = cc[i] * a + cur[i] * (1 - a);
+            fg = bg;
+            for (let i = 0; i < fg.length; i++) fg[i] = 1 - bg[i];
+            const cm = res.categoryMask;
+            if (cm) {
+                const cat = cm.getAsUint8Array(), cw = cm.width, chh = cm.height;
+                const n = w * h;
+                if (!classMap || classMap.length !== n) { classMap = new Uint8Array(n); prevCat = new Uint8Array(n); }
+                // 部位の境目のちらつきを抑える：2 フレーム続けて同じクラスになったときだけ書き換える
+                for (let y = 0, i = 0; y < h; y++) {
+                    const row = Math.min(chh - 1, Math.floor((y + 0.5) * chh / h)) * cw;
+                    for (let x = 0; x < w; x++, i++) {
+                        const c = cat[row + Math.min(cw - 1, Math.floor((x + 0.5) * cw / w))];
+                        if (c === prevCat[i]) classMap[i] = c;
+                        prevCat[i] = c;
+                    }
                 }
             }
         });
-    } else {
-        classConf = null;
-    }
-    // 画素ごとのクラス
-    if (classConf && classConf.length >= 6) {
-        const n = w * h;
-        if (!classMap || classMap.length !== n) classMap = new Uint8Array(n);
-        for (let i = 0; i < n; i++) {
-            let best = 0, bv = classConf[0][i];
-            for (let k = 1; k < classConf.length; k++) {
-                const v = classConf[k][i];
-                if (v > bv) { bv = v; best = k; }
-            }
-            classMap[i] = best;
-        }
     } else {
         classMap = null;
     }
@@ -1219,6 +1278,7 @@ function processFrame() {
                 people.push({
                     mask: resizeFloat(m.getAsFloat32Array(), m.width, m.height, w, h),
                     anchor: anchorOf(res.landmarks && res.landmarks[i]),
+                    lm: res.landmarks && res.landmarks[i],
                 });
             });
         });
