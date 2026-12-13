@@ -46,7 +46,7 @@ const DEFAULTS = {
     stillPct: 40,          // 前のフレームからの動きが線の太さのこの % 未満なら、まったく動かさない（静止しているものを静止させる）
     exhibitReloadH: 6,     // 展示モードで、何時間ごとにページを読み込み直すか（0 = しない）       // 骨格と顔の検出を1フレームおきに交互に行い、1フレームの処理を軽くする（動きが滑らかになる）          // パスの形を更新する頻度の上限（処理が間に合う限り毎フレーム）
     // ③ 外側の輪郭
-    outerEpsPct: 1.2,      // 直線化の強さ（人物の高さに対する %）
+    outerEpsPct: 0.9,      // 直線化の強さ（人物の高さに対する %）
     minArea: 0.3,          // 描かない輪郭の大きさ（画面面積に対する %）
     showHoles: true,       // 内側の穴（中抜き）
     minHoleArea: 0.05,     // 穴の最小面積（%）
@@ -87,12 +87,13 @@ const DEFAULTS = {
     mergeAngle: 6,         // これより小さい折れは1本の直線にまとめる（°）
     mirror: true,
     zoom: 1.0,
+    fit: 'contain',        // 'contain' = カメラの映像を切らずに全部表示（背景が白なので余白は見えない）、'cover' = 画面いっぱいに広げる（上下や左右が切れる）
     // ⑥ 参考画像の重ね表示
     refShow: false,
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v26';
+const PARAMS_KEY = 'substantially.params.v27';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -383,6 +384,20 @@ function composeHybrid(fg, people, w, h) {
             }
         }
     }
+    // 人ごとの骨格マスクの範囲。持ち物として足すのは、この範囲の少し外側まで（人に触れているソファや机を人にしない）
+    const bb = out.map(() => [Infinity, Infinity, -Infinity, -Infinity]);
+    for (let i = 0; i < n; i++) {
+        const x = i % w, y = (i / w) | 0;
+        for (let k = 0; k < K; k++) if (people[k].mask[i] >= ASSIGN) {
+            const b = bb[k];
+            if (x < b[0]) b[0] = x; if (y < b[1]) b[1] = y; if (x > b[2]) b[2] = x; if (y > b[3]) b[3] = y;
+        }
+    }
+    for (const b of bb) {
+        if (!(b[2] >= b[0])) continue;
+        const ph = b[3] - b[1];
+        b[0] -= ph * 0.18; b[2] += ph * 0.18; b[1] -= ph * 0.08; b[3] += ph * 0.05;
+    }
     const owner = new Int32Array(count + 1).fill(-1);
     for (let c = 1; c <= count; c++) {
         let best = 0;
@@ -398,9 +413,17 @@ function composeHybrid(fg, people, w, h) {
         if (c && owner[c] < 0) { size[c]++; sx[c] += i % w; sy[c] += (i / w) | 0; }
     }
     const minPx = params.minArea / 100 * n;
+    // 骨格のない塊は、髪・顔・肌が少しでも写っているときだけ人として残す（家具などの誤検出を描かない）
+    const skin = new Int32Array(count + 1);
+    if (classMap && classMap.length === n) {
+        for (let i = 0; i < n; i++) {
+            const c = map[i], k = classMap[i];
+            if (c && owner[c] < 0 && (k === CLS.hair || k === CLS.face || k === CLS.body)) skin[c]++;
+        }
+    }
     const extra = new Map();
     for (let c = 1; c <= count; c++) {
-        if (owner[c] < 0 && size[c] >= minPx) {
+        if (owner[c] < 0 && size[c] >= minPx && (!classMap || skin[c] >= size[c] * 0.02)) {
             const e = { anchor: { x: sx[c] / size[c] / w, y: sy[c] / size[c] / h }, mask: new Float32Array(n) };
             extra.set(c, e);
             out.push(e);
@@ -409,7 +432,10 @@ function composeHybrid(fg, people, w, h) {
     for (let i = 0; i < n; i++) {
         if (assigned[i] || !map[i]) continue;
         const o = owner[map[i]];
-        if (o >= 0) out[o].mask[i] = fg[i];
+        if (o >= 0) {
+            const b = bb[o], x = i % w, y = (i / w) | 0;
+            if (x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]) out[o].mask[i] = fg[i];
+        }
         else if (extra.has(map[i])) extra.get(map[i]).mask[i] = fg[i];
     }
     return out;
@@ -578,9 +604,10 @@ function approxPoly(contour, eps, w, h) {
 // 輪郭を直線化するとき、鋭くとがった所（指先・髪の毛先・靴の先・襟・股や脇の切れ込み）は残す。
 // 参考画像では、細かい部位はこの「とがった先」の鋭い針で繊細に表されている。
 // まず輪郭の点ごとに、前後 k 点との角度を測って鋭い所を探し、そこを必ず通るように区間ごとに直線化する
-function approxKeepTips(contour, eps, w, h, lwPx) {
+function approxKeepTips(contour, eps, w, h, lwPx, fineBox = null) {
     const raw = contourPoints(contour);
     const n = raw.length;
+    const inFine = (p) => !!fineBox && p[0] >= fineBox[0] && p[0] <= fineBox[2] && p[1] >= fineBox[1] && p[1] <= fineBox[3];
     if (n < 12 || !(params.tipKeep > 0)) return approxPoly(contour, eps, w, h);
     const k = Math.max(3, Math.round(lwPx * 1.5));
     if (n < k * 4) return approxPoly(contour, eps, w, h);
@@ -603,6 +630,9 @@ function approxKeepTips(contour, eps, w, h, lwPx) {
         const depth = Math.hypot(raw[i][0] - (a[0] + b[0]) / 2, raw[i][1] - (a[1] + b[1]) / 2);
         if (depth >= lwPx * 1.2) keep.push(i);
     }
+    // 頭の範囲の出入り口も区切りにして、その中だけ細かく直線化する
+    if (fineBox) for (let i = 0; i < n; i++) if (inFine(raw[i]) !== inFine(raw[(i + n - 1) % n])) keep.push(i);
+    keep.sort((a, b) => a - b);
     if (!keep.length) return approxPoly(contour, eps, w, h);
     if (keep.length === 1) keep.push((keep[0] + (n >> 1)) % n);
     const out = [];
@@ -610,7 +640,7 @@ function approxKeepTips(contour, eps, w, h, lwPx) {
         const i0 = keep[s2], i1 = keep[(s2 + 1) % keep.length];
         const seg = [];
         for (let j = i0; ; j = (j + 1) % n) { seg.push(raw[j]); if (j === i1) break; if (seg.length > n) break; }
-        const sp = simplifyOpen(seg, eps);
+        const sp = simplifyOpen(seg, inFine(seg[seg.length >> 1]) ? eps * 0.45 : eps);
         for (let j = 0; j < sp.length - 1; j++) out.push(sp[j]); // 区間の終わりは次の区間の始まり
     }
     if (out.length < 3) return approxPoly(contour, eps, w, h);
@@ -799,6 +829,111 @@ function edgeLines(w, h, hPx, sPx) {
     }
     contours.delete();
     hier.delete();
+    return out;
+}
+
+// 体の前にある腕の輪郭を、腕の骨（肩→肘→手首）に沿った帯の中のエッジから取る。
+// 腕が体の外に出ているときは外側の輪郭で描けているので、骨の中ほどが体の内側にあるときだけ探す
+const ARM_BONES = [[11, 13], [13, 15], [12, 14], [14, 16]];
+function armLines(track, w, h) {
+    const lm = track.lm, out = [];
+    if (!lm || !edgesReady) return out;
+    const vis = (p) => p && (p.visibility === undefined || p.visibility > 0.5);
+    const ins = insetMat.data;
+    for (const [a, b] of ARM_BONES) {
+        const A = lm[a], B = lm[b];
+        if (!vis(A) || !vis(B)) continue;
+        const ax0 = A.x * w, ay0 = A.y * h, bx0 = B.x * w, by0 = B.y * h;
+        const L = Math.hypot(bx0 - ax0, by0 - ay0);
+        if (L < 8) continue;
+        const mx = Math.round((ax0 + bx0) / 2), my = Math.round((ay0 + by0) / 2);
+        if (mx < 0 || my < 0 || mx >= w || my >= h || !ins[my * w + mx]) continue;
+        const ux = (bx0 - ax0) / L, uy = (by0 - ay0) / L, hw = Math.max(4, L * 0.35);
+        tmpMat.setTo(new cv.Scalar(0));
+        const quad = cv.matFromArray(4, 1, cv.CV_32SC2, [
+            Math.round(ax0 - uy * hw), Math.round(ay0 + ux * hw), Math.round(bx0 - uy * hw), Math.round(by0 + ux * hw),
+            Math.round(bx0 + uy * hw), Math.round(by0 - ux * hw), Math.round(ax0 + uy * hw), Math.round(ay0 - ux * hw)]);
+        const qv = new cv.MatVector();
+        qv.push_back(quad);
+        cv.fillPoly(tmpMat, qv, new cv.Scalar(255));
+        quad.delete(); qv.delete();
+        cv.bitwise_and(tmpMat, edgeMat, tmpMat);
+        cv.bitwise_and(tmpMat, insetMat, tmpMat);
+        const cs = new cv.MatVector(), hi = new cv.Mat();
+        cv.findContours(tmpMat, cs, hi, cv.RETR_LIST, cv.CHAIN_APPROX_NONE);
+        const d2 = (p, q) => (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2;
+        for (let i = 0; i < cs.size(); i++) {
+            const c = cs.get(i);
+            const all = contourPoints(c);
+            c.delete();
+            if (all.length < 6) continue;
+            let i0 = 0, i1 = 0, best = -1;
+            for (let j = 0; j < all.length; j++) { const v = d2(all[j], all[0]); if (v > best) { best = v; i0 = j; } }
+            best = -1;
+            for (let j = 0; j < all.length; j++) { const v = d2(all[j], all[i0]); if (v > best) { best = v; i1 = j; } }
+            const seg = [];
+            for (let j = i0; ; j = (j + 1) % all.length) { seg.push(all[j]); if (j === i1) break; }
+            const pts = tidyLine(seg, Math.max(1, L * 0.06), 3);
+            if (!pts) continue;
+            const e0 = pts[0], e1 = pts[pts.length - 1];
+            const len = Math.hypot(e1[0] - e0[0], e1[1] - e0[1]);
+            const cos = Math.abs(((e1[0] - e0[0]) * ux + (e1[1] - e0[1]) * uy) / (len || 1));
+            if (len < L * 0.35 || cos < Math.cos(Math.PI / 6)) continue; // 骨に沿っていない線は腕の輪郭ではない
+            out.push({ pts: pts.map(([x, y]) => [(x + 0.5) / w, (y + 0.5) / h]), closed: false, len: len * 3, face: false, part: true });
+        }
+        cs.delete(); hi.delete();
+    }
+    return out;
+}
+
+// 関節の近くの線ほど優先度（len）を上げる
+const JOINTS = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
+function jointPriority(track, items, w, h, scale) {
+    const lm = track.lm;
+    if (!lm) return;
+    const ax = w / h, r = Math.max(0.02, scale * 0.07);
+    const js = JOINTS.map(i => lm[i]).filter(p => p && (p.visibility === undefined || p.visibility > 0.5));
+    if (!js.length) return;
+    for (const it of items) {
+        const n = it.pts.length, probe = [it.pts[0], it.pts[n - 1], it.pts[n >> 1]];
+        let dmin = Infinity;
+        for (const q of probe) for (const j of js) dmin = Math.min(dmin, Math.hypot((q[0] - j.x) * ax, q[1] - j.y));
+        if (dmin < r) it.len *= 2;
+    }
+}
+
+// 線を少しずつ区切って見ていき、65% 以上が輪郭や先に選んだ線のすぐそば（線の太さの 1.2 倍以内）を通る線は捨てる
+function dropCrowded(lines, outers, ax, lwN) {
+    const segs = [];
+    const addSegs = (pts, closed) => {
+        for (let k = 1; k < pts.length; k++) segs.push([pts[k - 1], pts[k]]);
+        if (closed && pts.length > 2) segs.push([pts[pts.length - 1], pts[0]]);
+    };
+    for (const o of outers) addSegs(o, true);
+    const near = lwN * 1.2;
+    const distSeg = (p, [a, b]) => {
+        const ax0 = a[0] * ax, bx0 = b[0] * ax, px = p[0] * ax;
+        const dx = bx0 - ax0, dy = b[1] - a[1], L2 = dx * dx + dy * dy || 1e-12;
+        const t = Math.max(0, Math.min(1, ((px - ax0) * dx + (p[1] - a[1]) * dy) / L2));
+        return Math.hypot(ax0 + t * dx - px, a[1] + t * dy - p[1]);
+    };
+    const out = [];
+    for (const l of lines) {
+        const samples = [];
+        const pts = l.closed ? l.pts.concat([l.pts[0]]) : l.pts;
+        for (let k = 1; k < pts.length; k++) {
+            const a = pts[k - 1], b = pts[k];
+            const L = Math.hypot((b[0] - a[0]) * ax, b[1] - a[1]);
+            const m = Math.max(1, Math.ceil(L / lwN));
+            for (let t = 0; t < m; t++) samples.push([a[0] + (b[0] - a[0]) * t / m, a[1] + (b[1] - a[1]) * t / m]);
+        }
+        if (!samples.length) continue;
+        let close = 0;
+        for (const p of samples) if (segs.some(sg => distSeg(p, sg) < near)) close++;
+        if (close > samples.length * 0.65) continue;
+        out.push(l);
+        addSegs(l.pts, l.closed);
+    }
     return out;
 }
 
@@ -1669,11 +1804,14 @@ function trackToFigure(track, w, h, faces) {
     const minHA = params.minHoleArea / 100 * total;
     const eps = Math.max(0.5, sPx * params.outerEpsPct * params.abstraction / 100);
     const fig = { h: hPx / h, contours: [], lines: [] };
+    // 頭のまわりは細かく直線化する（横顔の鼻・あご、髪のかたまりの形を残す）
+    const hb = myFaces.find(fc => fc.box);
+    const headBox = hb ? [hb.box[0] * w, hb.box[1] * h, hb.box[2] * w, hb.box[3] * h] : null;
 
     for (let i = 0; i < contours.size(); i++) {
         if (H[i * 4 + 3] !== -1) continue;
         const c = contours.get(i);
-        const outer = Math.abs(cv.contourArea(c)) >= minA ? approxKeepTips(c, eps, w, h, lineWidthN() * h) : null;
+        const outer = Math.abs(cv.contourArea(c)) >= minA ? approxKeepTips(c, eps, w, h, lineWidthN() * h, headBox) : null;
         c.delete();
         if (!outer) continue;
         const holes = [];
@@ -1727,6 +1865,10 @@ function trackToFigure(track, w, h, faces) {
             return Math.min((x1 - x0) * ax, y1 - y0) >= lineWidthN() * 3.5;
         });
     }
+    // 体の前にある腕（胸の前で組んだ腕・腰に当てた手など）の輪郭。参考画像では腕も自分の輪郭で描かれる
+    if (params.showEdges) inner.push(...armLines(track, w, h));
+    // 関節（肩・肘・手首・腰・膝・足首）の近くの線を優先する。参考画像の内側の線は、皺や袖口・裾など関節のまわりに集まる
+    jointPriority(track, inner, w, h, scale);
     const reach = hPx * params.edgeInsetPct / 100 * 2.5; // 内側の線を輪郭まで伸ばす最大の長さ（px）
     // 線の太さの 3 倍より短い線は、描くと黒いかたまりになるだけなので描かない（遠くの人ほど効く）
     const lwN = lineWidthN();
@@ -1745,6 +1887,8 @@ function trackToFigure(track, w, h, faces) {
         })
         .map(({ pts, closed }) => ({ pts: abstractPts(pts, closed, ax, sN), closed }))
         .filter(l => l.pts.length >= 2);
+    // 輪郭やほかの線とほぼ重なって並ぶ線は描かない（太い線どうしがくっついて黒い面になるため）
+    fig.lines = dropCrowded(fig.lines, fig.contours.map(c => c.outer), ax, lineWidthN());
     for (const fc of myFaces) fig.lines.push(...fc.feats); // 目・眉・鼻・口（細かいので抽象化しすぎない）
     fig.lines = steadyLines(track, fig.lines, ax, sN);
     let path = linkFigure(fig.contours.filter(c => c.outer.length >= 3), fig.lines, ax);
@@ -2140,8 +2284,14 @@ function capSpikes(pts, lw) {
     if (n < 3 || !(params.spikeMax > 0)) return pts;
     const Lmax = lw * params.spikeMax;
     const out = pts.map(p => p.slice());
+    // 同じ位置を2回以上通る点（線どうしのつなぎ目・往復の折り返し）は動かさない。
+    // 1回目と2回目で引き込む向きが変わると、行きと帰りの線がずれて黒いくさび形になるため
+    const seen = new Map();
+    const key = (p) => Math.round(p[0] * 4) + ',' + Math.round(p[1] * 4);
+    for (const p of pts) seen.set(key(p), (seen.get(key(p)) || 0) + 1);
     for (let k = 1; k < n - 1; k++) {
         const B = pts[k], A = pts[k - 1], C = pts[k + 1];
+        if (seen.get(key(B)) > 1) continue;
         let ux = A[0] - B[0], uy = A[1] - B[1], wx = C[0] - B[0], wy = C[1] - B[1];
         const lu = Math.hypot(ux, uy), lw2 = Math.hypot(wx, wy);
         if (!(lu > 0 && lw2 > 0)) continue;
@@ -2201,15 +2351,16 @@ function render() {
 
     const vw = state.vw, vh = state.vh;
     if (figures.length && vw) {
-        // 画面いっぱいに（cover）表示
-        const sc = Math.max(cw / vw, ch / vh) * params.zoom;
+        // contain：カメラの映像を切らずに全部入れる（全身が画面から切れない）。cover：画面いっぱい（上下か左右が切れる）
+        const sc = (params.fit === 'cover' ? Math.max(cw / vw, ch / vh) : Math.min(cw / vw, ch / vh)) * params.zoom;
         state.renderScale = sc / dpr;
         const ox = (cw - vw * sc) / 2, oy = (ch - vh * sc) / 2;
         const mirror = params.mirror;
 
         ctx.strokeStyle = INK;
         ctx.lineJoin = 'miter';           // 鋭角は黒いトゲ（針）になる
-        ctx.miterLimit = miterLimitFor(params.spikeAngle);
+        // 針の長さが「線の太さ × spikeMax」を超える角は、針を出さずに平らに切る（長い針・場違いな棘を出さない）
+        ctx.miterLimit = Math.min(miterLimitFor(params.spikeAngle), Math.max(1, params.spikeMax * 2));
         ctx.lineCap = 'butt';
         // 1人＝1本の線。beginPath から stroke まで、途中で途切れない
         for (const f of figures) {
@@ -2313,7 +2464,7 @@ function exportSVG() {
     }).join('\n');
     const svg = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}">
-  <g id="SUBSTANTIALLY" fill="none" stroke="${INK}" stroke-linejoin="miter" stroke-miterlimit="${f(miterLimitFor(params.spikeAngle))}" stroke-linecap="butt">
+  <g id="SUBSTANTIALLY" fill="none" stroke="${INK}" stroke-linejoin="miter" stroke-miterlimit="${f(Math.min(miterLimitFor(params.spikeAngle), Math.max(1, params.spikeMax * 2)))}" stroke-linecap="butt">
 ${paths}
   </g>
 </svg>
@@ -2804,6 +2955,7 @@ function buildGUI() {
     fLook.add(params, 'tipKeep', 0, 90, 5).name('輪郭のとがりを残す角度（°）');
     fLook.add(params, 'mergeAngle', 0, 30, 0.5).name('直線にまとめる折れ（°）');
     fLook.add(params, 'mirror').name('左右反転');
+    fLook.add(params, 'fit', { '映像を全部表示（切らない）': 'contain', '画面いっぱい（上下が切れる）': 'cover' }).name('表示');
     fLook.add(params, 'zoom', 0.5, 2, 0.01).name('拡大');
 
     const fRef = gui.addFolder('⑥ 参考画像と見比べる');
