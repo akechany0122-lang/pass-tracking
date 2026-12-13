@@ -52,7 +52,7 @@ const DEFAULTS = {
     // ④ 内側の線
     showParts: true,       // 部位の境目（髪・顔・手・持ち物の多角形）
     showEdges: true,       // 人物の内側のエッジ（服の境目・靴など）
-    innerMax: 16,          // 1人あたりの内側の線の上限
+    innerMax: 20,          // 1人あたりの内側の線の上限
     faceFeatures: true,    // 目・眉・鼻・口（Face Landmarker）
     faceShadow: 1.1,       // 陰影とみなす暗さ（顔の平均から標準偏差の何倍暗いか）
     faceLocal: 7,          // 局所的な陰影とみなす暗さ（まわりより何段暗いか。小さいほど細かく拾う）
@@ -64,13 +64,13 @@ const DEFAULTS = {
     innerEpsPct: 1.6,      // 内側の線の直線化（人物の高さに対する %）
     linePts: 3,            // 内側の線1本あたりの点の数の上限（2 = 1本の直線、3 = 1回だけ折れる）
     straightMin: 0.65,     // ジグザグの線を捨てる度合い（両端の距離 ÷ 線の長さ がこれより小さい線は描かない）
-    edgeMinLenPct: 11,     // これより短いエッジは捨てる（人物の高さに対する %）
+    edgeMinLenPct: 9,      // これより短いエッジは捨てる（人物の高さに対する %）
     edgeLow: 40,           // Canny のしきい値
     edgeHigh: 110,
     edgeInsetPct: 3.5,       // 外側の輪郭からどれだけ内側でエッジを取るか（%）
     // ⑤ 見た目（参考画像20枚の実測：線の太さ＝画面の高さの約1.35%で一定、人物は高さの約83%）
     //   背景は白・線は黒で固定。1人＝1本の線。
-    lineWidthPct: 1.55,    // 線の太さ（全身が映る距離での人物の高さに対する %。距離によらず一定）。
+    lineWidthPct: 2.0,     // 線の太さ（全身が映る距離での人物の高さに対する %。距離によらず一定）。
                            // 参考画像 50 枚の実測：線の太さ ÷ 人物の高さ（頭〜足）= 1.40〜1.64%、中央値 1.56%
     maxLinePct: 5,         // 線の太さの上限（画面の高さに対する %）
     refBodyPct: 83,        // 全身が映る距離での人物の高さ（画面の高さに対する %）。線の太さは、この大きさの人に合わせて一定にする
@@ -87,7 +87,7 @@ const DEFAULTS = {
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v21';
+const PARAMS_KEY = 'substantially.params.v22';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -600,6 +600,27 @@ function tidyLine(seg, eps, maxPts = params.linePts) {
     return pts.length >= 2 ? pts : null;
 }
 
+// 開いた線の両端を、その向きのまま形の縁（マスクの外に出る所）まで伸ばす。
+// 参考画像の内側の線（服の皺・前髪の線）は、宙に浮かずに輪郭まで届いて交わる。
+// pts はピクセル座標。maxLen までに縁に届かなければ、その端はそのまま
+function extendToEdge(pts, mask, W, H, maxLen) {
+    if (pts.length < 2 || !(maxLen > 0)) return pts;
+    const out = pts.map(p => p.slice());
+    const ext = (end, prev) => {
+        const dx = end[0] - prev[0], dy = end[1] - prev[1], L = Math.hypot(dx, dy);
+        if (!(L > 0)) return end;
+        const ux = dx / L, uy = dy / L;
+        for (let t = 1; t <= maxLen; t++) {
+            const x = Math.round(end[0] + ux * t), y = Math.round(end[1] + uy * t);
+            if (x < 0 || y < 0 || x >= W || y >= H || !mask[y * W + x]) return [end[0] + ux * (t - 1), end[1] + uy * (t - 1)];
+        }
+        return end;
+    };
+    out[0] = ext(out[0], out[1]);
+    out[out.length - 1] = ext(out[out.length - 1], out[out.length - 2]);
+    return out;
+}
+
 function contourPoints(c) {
     const d = c.data32S, n = c.rows, pts = new Array(n);
     for (let j = 0; j < n; j++) pts[j] = [d[j * 2], d[j * 2 + 1]];
@@ -781,7 +802,8 @@ function steadyLines(track, lines, ax, sN) {
     const pc = track.lineC || c;
     const dx = c.x - pc.x, dy = c.y - pc.y;
     track.lineC = { x: c.x, y: c.y };
-    const tol = Math.max(0.01, sN * 0.05);
+    // 対応づける距離は人の大きさで決める（近づいて細かく描くときも、同じ線を同じ線として扱えるように）
+    const tol = Math.max(0.015, (track.scale || sN) * 0.05);
     const a = params.lineSteady;
     const d = (p, q) => Math.hypot((p[0] - q[0]) * ax, p[1] - q[1]);
     const mid = (pts) => { let x = 0, y = 0; for (const p of pts) { x += p[0]; y += p[1]; } return [x / pts.length, y / pts.length]; };
@@ -936,6 +958,18 @@ const FACE_PARTS = [
 const faceCanvas = document.createElement('canvas');
 faceCanvas.width = faceCanvas.height = 256;
 const faceCtx = faceCanvas.getContext('2d');
+// 顔の検出を休むフレームでは、前回の顔の線を、顔の動きの分だけずらして使う（頭の輪郭から顔が遅れて離れないように）
+function predictFace(f) {
+    const [vx, vy] = f.vel || [0, 0];
+    if (!vx && !vy) return f;
+    const sh = ([x, y]) => [x + vx, y + vy];
+    return {
+        ...f, center: sh(f.center),
+        feats: f.feats.map(it => ({ ...it, pts: it.pts.map(sh) })),
+        box: f.box && [f.box[0] + vx, f.box[1] + vy, f.box[2] + vx, f.box[3] + vy],
+    };
+}
+
 function detectFaces(vw, vh, poseLms) {
     const ax = vw / vh;
     const out = [];
@@ -1097,6 +1131,13 @@ function faceFromImage(lm, vw, vh, ax) {
             for (const r of runsOf(raw, true, cv.arcLength(c, true))) {
                 let pts;
                 if (r.closed) {
+                    // 顔の外（髪の中）にある大きな閉じた形は描かない。頭の輪郭の内側にもう1つ頭があるように見え、
+                    // 顔と頭が分かれて見える原因になる（髪は外側の輪郭と前髪の線だけで表す）
+                    let bx0 = Infinity, bx1 = -Infinity, by0 = Infinity, by1 = -Infinity, cx = 0, cy = 0;
+                    for (const [x, y] of r.pts) { bx0 = Math.min(bx0, x); bx1 = Math.max(bx1, x); by0 = Math.min(by0, y); by1 = Math.max(by1, y); cx += x; cy += y; }
+                    cx = Math.round(cx / r.pts.length); cy = Math.round(cy / r.pts.length);
+                    const inOval = cx >= 0 && cy >= 0 && cx < FS && cy < FS && oval.data[cy * FS + cx];
+                    if (!inOval && Math.max(bx1 - bx0, by1 - by0) > fPx * 0.3) continue;
                     // 閉じた形も角の数を抑える（多いとガタガタに見える）
                     let e = eps;
                     pts = simplifyClosed(r.pts, e);
@@ -1105,6 +1146,7 @@ function faceFromImage(lm, vw, vh, ax) {
                 } else {
                     pts = tidyLine(r.pts, eps);
                     if (!pts) continue;
+                    pts = extendToEdge(pts, head.data, FS, FS, fPx * 0.2); // 前髪の線などを頭の輪郭まで届かせる
                 }
                 items.push({ pts, closed: r.closed, len: r.len });
             }
@@ -1137,7 +1179,7 @@ function faceFromImage(lm, vw, vh, ax) {
             for (const [x, y] of seg) if (rd[y * FS + x]) onRim++;
             if (onRim > seg.length * 0.5) continue;
             const pts = tidyLine(seg, eps);
-            if (pts) items.push({ pts, closed: false, len: len * 0.7 }); // 陰影の形を優先
+            if (pts) items.push({ pts: extendToEdge(pts, head.data, FS, FS, fPx * 0.12), closed: false, len: len * 0.7 }); // 陰影の形を優先
         }
 
         // 目・鼻・口：その辺り（顔の点で場所だけ決める）の中で、まわりより暗い形を探して描く。
@@ -1570,7 +1612,11 @@ function trackToFigure(track, w, h, faces) {
         c.outer = abstractPts(c.outer, true, ax, sN);
         c.holes = c.holes.map(hl => abstractPts(hl, true, ax, sN)).filter(hl => hl.length >= 3);
     }
+    const reach = hPx * params.edgeInsetPct / 100 * 2.5; // 内側の線を輪郭まで伸ばす最大の長さ（px）
     fig.lines = selectInner(inner, Math.round(params.innerMax * Math.min(2.5, Math.max(0.5, Math.pow(near, 0.8)))))
+        .map(it => it.closed ? it : {
+            ...it, pts: extendToEdge(it.pts.map(([x, y]) => [x * w, y * h]), binMat.data, w, h, reach).map(([x, y]) => [x / w, y / h]),
+        })
         .map(({ pts, closed }) => ({ pts: abstractPts(pts, closed, ax, sN), closed }))
         .filter(l => l.pts.length >= 2);
     for (const fc of myFaces) fig.lines.push(...fc.feats); // 目・眉・鼻・口（細かいので抽象化しすぎない）
@@ -1664,12 +1710,21 @@ function processFrame() {
     // 顔のパーツ（目・眉・鼻・口）。小さいので元の解像度の映像で取る
     let faces = [];
     if (params.faceFeatures && faceLandmarker) {
-        if (alt && runPose && faceCache) faces = faceCache;
+        if (alt && runPose && faceCache) faces = faceCache.map(f => predictFace(f));
         else {
             try {
                 faces = detectFaces(vw, vh, poseLms);
             } catch (e) {
                 console.warn('顔のパーツを取得できませんでした', e); // 顔が取れなくても全身の線は描く
+            }
+            for (const f of faces) {
+                // 前回の同じ顔との差（2 フレーム分の動き）を覚えておき、検出しないフレームでは 1 フレーム分だけ進める
+                let best = null, bd = 0.15;
+                for (const o of (faceCache || [])) {
+                    const d = Math.hypot(f.center[0] - o.center[0], f.center[1] - o.center[1]);
+                    if (d < bd) { bd = d; best = o; }
+                }
+                f.vel = best ? [(f.center[0] - best.center[0]) / 2, (f.center[1] - best.center[1]) / 2] : [0, 0];
             }
             faceCache = faces;
         }
