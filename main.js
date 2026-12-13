@@ -47,21 +47,22 @@ const DEFAULTS = {
     // ④ 内側の線
     showParts: true,       // 部位の境目（髪・顔・手・持ち物の多角形）
     showEdges: true,       // 人物の内側のエッジ（服の境目・靴など）
-    innerMax: 40,          // 1人あたりの内側の線の上限
+    innerMax: 30,          // 1人あたりの内側の線の上限
     faceFeatures: true,    // 目・眉・鼻・口（Face Landmarker）
     faceShadow: 1.1,       // 陰影とみなす暗さ（顔の平均から標準偏差の何倍暗いか）
     faceLocal: 7,          // 局所的な陰影とみなす暗さ（まわりより何段暗いか。小さいほど細かく拾う）
-    faceAbsPct: 3,         // 顔の線の直線化（顔の大きさに対する %）
-    faceMax: 12,
-    eyeLineRatio: 1.8,     // 顔の中で、長さが幅のこの倍以上の暗い形は1本の線で表す（0 で囲む）           // 頭（髪＋顔）の中の線の上限
+    faceAbsPct: 7,         // 顔の線の直線化（顔の大きさに対する %）。参考画像の顔は短い直線が数本だけ
+    faceMax: 7,            // 頭（髪＋顔）の中の線の上限
+    eyeLineRatio: 1.4,     // 顔の中で、長さが幅のこの倍以上の暗い形は1本の直線で表す（0 で囲む）
     innerEpsPct: 0.9,      // 内側の線の直線化（人物の高さに対する %）
     edgeMinLenPct: 8,      // これより短いエッジは捨てる（人物の高さに対する %）
     edgeLow: 40,           // Canny のしきい値
     edgeHigh: 110,
-    edgeInsetPct: 2,       // 外側の輪郭からどれだけ内側でエッジを取るか（%）
+    edgeInsetPct: 3.5,       // 外側の輪郭からどれだけ内側でエッジを取るか（%）
     // ⑤ 見た目（参考画像20枚の実測：線の太さ＝画面の高さの約1.35%で一定、人物は高さの約83%）
     //   背景は白・線は黒で固定。1人＝1本の線。
-    lineWidthPct: 0.9,     // 線の太さ（その人の全身の高さに対する %。近づくと太くなる。参考画像の実測 ≒1.6%）
+    lineWidthPct: 1.55,    // 線の太さ（その人の全身の高さに対する %。近づくと太くなる）。
+                           // 参考画像 50 枚の実測：線の太さ ÷ 人物の高さ（頭〜足）= 1.40〜1.64%、中央値 1.56%
     maxLinePct: 5,         // 線の太さの上限（画面の高さに対する %）
     abstraction: 1,        // 抽象度（直線化の強さ・まとめる線分の長さにかける倍率）
     minSegPct: 1.1,        // これより短い線分はまとめて、長い直線だけにする（その人の高さに対する %）
@@ -74,7 +75,7 @@ const DEFAULTS = {
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v15';
+const PARAMS_KEY = 'substantially.params.v17';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -472,7 +473,7 @@ function updateTracks(frameMasks) {
 // 見積もりは 3 つ：マスクの高さ／顔の大きさ（額〜あご ≒ 身長の 13%）／胴の長さ（肩〜腰 ≒ 身長の 30%）。
 // 顔や骨格が一瞬取れなくても 3 秒は前の値を使い、直近 9 回の中央値をとり、
 // 4% 未満の変化は無視して、ゆっくり追いかける（線の太さ・抽象度が急に変わらない）
-function updateScale(track, hPxN, faces) {
+function updateScale(track, hPxN, faces, full) {
     const now = performance.now();
     let est = hPxN;
     let fEst = 0;
@@ -492,7 +493,9 @@ function updateScale(track, hPxN, faces) {
     }
     if (tEst) { track.torsoEst = tEst; track.torsoAt = now; }
     else if (track.torsoEst && now - track.torsoAt < 3000) tEst = track.torsoEst;
-    est = Math.max(est, fEst, tEst);
+    // 全身が画面に収まっているときは、描く人物の高さそのものを基準にする（参考画像と同じ測り方）。
+    // 切り抜きが足りないときだけ、顔・胴からの見積もりで補う。はみ出しているときは見積もりの大きいほう
+    est = full ? Math.max(est, 0.8 * Math.max(fEst, tEst)) : Math.max(est, fEst, tEst);
 
     const hist = track.hist || (track.hist = []);
     hist.push(est);
@@ -955,7 +958,7 @@ function faceFromImage(lm, vw, vh, ax) {
             // どれが目かは決めず、形が細長いかどうかだけで決める
             const line = centerLine(raw, oval.data, params.eyeLineRatio);
             if (line) {
-                const pts = simplifyOpen(line, eps * 0.7);
+                const pts = simplifyOpen(line, eps);
                 if (pts.length >= 2) items.push({ pts, closed: false, len: cv.arcLength(c, true) });
                 continue;
             }
@@ -999,7 +1002,7 @@ function faceFromImage(lm, vw, vh, ax) {
         for (let i = items.length - 1; i >= 0; i--) {
             let x0b = Infinity, x1b = -Infinity, y0b = Infinity, y1b = -Infinity;
             for (const [x, y] of items[i].pts) { x0b = Math.min(x0b, x); x1b = Math.max(x1b, x); y0b = Math.min(y0b, y); y1b = Math.max(y1b, y); }
-            if (Math.max(x1b - x0b, y1b - y0b) < lwPx * 3) items.splice(i, 1);
+            if (Math.max(x1b - x0b, y1b - y0b) < lwPx * 2.2) items.splice(i, 1);
         }
         // 顔の中の線を優先する（髪の長い線ばかりにならないように）
         const ov = oval.data;
@@ -1044,7 +1047,7 @@ function centerLine(raw, ovalData, ratio) {
         return [u, v];
     });
     if (u1 - u0 < (v1 - v0) * ratio) return null; // 細長くない（丸い・四角い形はそのまま囲む）
-    const NB = 5, sum = new Array(NB).fill(0), cnt = new Array(NB).fill(0);
+    const NB = 3, sum = new Array(NB).fill(0), cnt = new Array(NB).fill(0); // 3 区間：ほぼ直線（ゆるく折れる程度）
     for (const [u, v] of uv) {
         const b = Math.min(NB - 1, Math.floor((u - u0) / (u1 - u0) * NB));
         sum[b] += v; cnt[b]++;
@@ -1132,7 +1135,8 @@ function trackToFigure(track, w, h, faces) {
     // 人の「大きさ」（全身の高さの見積もり。画面の高さ＝1）。
     // 画面に近づいて体が画面からはみ出しても、顔の大きさから全身の高さを見積もる
     // （額〜あごは身長の約13%）。線の太さ・抽象度はこれに比例させ、見た目の比率を一定にする
-    const scale = updateScale(track, hPx / h, myFaces);
+    const full = minY > h * 0.01 && maxY < h * 0.99; // 頭から足まで画面に収まっている
+    const scale = updateScale(track, hPx / h, myFaces, full);
     const sPx = Math.min(scale * h, hPx * 3); // 直線化の基準（極端な値にならないよう上限）
 
     // ③ 外側の輪郭と内側の穴（RETR_CCOMP）→ ④ 直線化 → ⑤ 小さな輪郭を捨てる
