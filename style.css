@@ -322,8 +322,19 @@ input[type="range"]::-moz-range-thumb {
     cursor: pointer;
 }
 
+.actions button:nth-child(4),
 .actions button:last-child {
     border-right: none;
+}
+
+/* 2段目（REC・EXHIBIT）は2つずつ */
+.actions button.wide {
+    grid-column: span 2;
+    border-top: 1.5px solid var(--ink);
+}
+
+.actions button#recBtn.active {
+    animation: blink 1.2s steps(2) infinite;
 }
 
 .actions button:hover,
@@ -335,7 +346,8 @@ input[type="range"]::-moz-range-thumb {
 /* カメラを動かしていない間は STOP / FREEZE / SVG は使えない */
 body:not(.running) #stopBtn,
 body:not(.running) #freezeBtn,
-body:not(.running) #svgBtn {
+body:not(.running) #svgBtn,
+body:not(.running) #recBtn {
     opacity: 0.3;
     pointer-events: none;
 }
@@ -363,8 +375,15 @@ body.ui-hidden .lil-gui.autoPlace {
     display: none !important;
 }
 
-body.running.ui-hidden {
+body.running.ui-hidden,
+body.exhibit {
     cursor: none;
+}
+
+/* 展示モード：カメラの付け直し中も白い紙のまま（開始ボタンや状態表示を出さない） */
+body.exhibit #intro,
+body.exhibit .status-badge {
+    display: none !important;
 }
 
 /* ---------------------------------------------------------------- 状態表示 */

@@ -35,8 +35,10 @@ const DEFAULTS = {
     // ② マスク整形・ちらつき
     openSize: 2,           // ノイズ除去（オープニング）の大きさ
     closeSize: 7,          // すき間埋め（クロージング）。大きすぎると形がなめらかになりすぎる
-    smoothing: 0.5,        // 前フレームとのブレンド率（0 = ブレンドなし）
-    shapeFps: 30,          // パスの形を更新する頻度の上限（処理が間に合う限り毎フレーム）
+    smoothing: 0.4,        // 前フレームとのブレンド率（0 = ブレンドなし）
+    shapeFps: 30,
+    alternate: true,
+    exhibitReloadH: 6,     // 展示モードで、何時間ごとにページを読み込み直すか（0 = しない）       // 骨格と顔の検出を1フレームおきに交互に行い、1フレームの処理を軽くする（動きが滑らかになる）          // パスの形を更新する頻度の上限（処理が間に合う限り毎フレーム）
     // ③ 外側の輪郭
     outerEpsPct: 1.2,      // 直線化の強さ（人物の高さに対する %）
     minArea: 0.3,          // 描かない輪郭の大きさ（画面面積に対する %）
@@ -72,7 +74,7 @@ const DEFAULTS = {
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v14';
+const PARAMS_KEY = 'substantially.params.v15';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -136,6 +138,7 @@ function showBadge(text, ms = 0) {
 function updateBadge() {
     if (!statusBadge) return;
     if (modelLoading) { statusBadge.textContent = 'LOADING MODEL'; statusBadge.classList.remove('hidden'); }
+    else if (rec.mr) { statusBadge.textContent = '● REC ' + recTime(); statusBadge.classList.remove('hidden'); }
     else if (state.frozen) { statusBadge.textContent = 'FREEZE'; statusBadge.classList.remove('hidden'); }
     else statusBadge.classList.add('hidden');
 }
@@ -282,6 +285,7 @@ async function ensureModels() {
 const procCanvas = document.createElement('canvas');
 const procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
 let procW = 0, procH = 0;
+let frameNo = 0, poseCache = null, faceCache = null; // 交互検出用の前の結果
 
 // float マスクを (dw, dh) にバイリニアで拡大縮小（常にコピーを返す）
 function resizeFloat(src, sw, sh, dw, dh) {
@@ -354,7 +358,8 @@ function composeHybrid(fg, people, w, h) {
         for (let k = 0; k < K; k++) {
             const c = people[k].mask[i];
             if (c >= ASSIGN) {
-                out[k].mask[i] = f > c ? f : c;
+                // 前のフレームの骨格マスク（stale）は人の振り分けだけに使い、形は今の切り抜きに従う（残像を出さない）
+                out[k].mask[i] = people[k].stale ? f : (f > c ? f : c);
                 assigned[i] = 1;
                 if (lab) votes[lab * K + k]++;
             }
@@ -1150,8 +1155,10 @@ function processFrame() {
         procCanvas.width = w; procCanvas.height = h;
         allocMats(w, h);
         tracks = [];
+        poseCache = null;
     }
     state.vw = vw; state.vh = vh;
+    frameNo++;
     procCtx.drawImage(video, 0, 0, w, h);
 
     let ts = performance.now();
@@ -1196,8 +1203,15 @@ function processFrame() {
     } else {
         classMap = null;
     }
-    const poseLms = [];
-    if (needsPose()) {
+    // 動きを滑らかにするため、重い骨格（Pose）と顔の検出は1フレームおきに交互に行い、
+    // 行わないフレームは前の結果を使う（切り抜きは毎フレーム）
+    const alt = params.alternate && params.segMode === 'hybrid';
+    const runPose = !alt || !poseCache || frameNo % 2 === 0;
+    let poseLms = [];
+    if (needsPose() && !runPose) {
+        poseLms = poseCache.lms;
+        people.push(...poseCache.people.map(p => ({ ...p, stale: true })));
+    } else if (needsPose()) {
         poseLandmarker.detectForVideo(procCanvas, ts, (res) => {
             for (const lm of (res.landmarks || [])) poseLms.push(lm.map(p => ({ x: p.x, y: p.y, v: p.visibility })));
             const masks = res.segmentationMasks || [];
@@ -1208,15 +1222,20 @@ function processFrame() {
                 });
             });
         });
+        poseCache = { lms: poseLms, people: people.slice() };
     }
 
     // 顔のパーツ（目・眉・鼻・口）。小さいので元の解像度の映像で取る
-    const faces = [];
+    let faces = [];
     if (params.faceFeatures && faceLandmarker) {
-        try {
-            faces.push(...detectFaces(vw, vh, poseLms));
-        } catch (e) {
-            console.warn('顔のパーツを取得できませんでした', e); // 顔が取れなくても全身の線は描く
+        if (alt && runPose && faceCache) faces = faceCache;
+        else {
+            try {
+                faces = detectFaces(vw, vh, poseLms);
+            } catch (e) {
+                console.warn('顔のパーツを取得できませんでした', e); // 顔が取れなくても全身の線は描く
+            }
+            faceCache = faces;
         }
     }
 
@@ -1383,8 +1402,8 @@ document.addEventListener('visibilitychange', async () => {
 
 async function startCamera() {
     if (!state.opencvReady) {
-        alert('OpenCV の読み込みが完了していません。少し待ってから再度お試しください。');
-        return;
+        notify('OpenCV の読み込みが完了していません。少し待ってから再度お試しください。');
+        return false;
     }
     let stream;
     let selectedDeviceId = cameraSelect ? cameraSelect.value : null;
@@ -1410,10 +1429,14 @@ async function startCamera() {
             stream = await navigator.mediaDevices.getUserMedia({ video: fallbackConstraints, audio: false });
         } catch (fallbackError) {
             console.error(fallbackError);
-            alert("カメラ接続エラー: " + fallbackError.name + "\n\n【よくある原因】\n1. 他のアプリ(Zoom, OBS, カメラメーカーの公式ソフト等)がカメラを使用中\n2. ブラウザでカメラのアクセスが許可されていない\n3. ケーブル接続やカメラ本体のモード設定(動画モード等)が正しくない");
-            return;
+            notify("カメラ接続エラー: " + fallbackError.name + "\n\n【よくある原因】\n1. 他のアプリ(Zoom, OBS, カメラメーカーの公式ソフト等)がカメラを使用中\n2. ブラウザでカメラのアクセスが許可されていない\n3. ケーブル接続やカメラ本体のモード設定(動画モード等)が正しくない");
+            return false;
         }
     }
+
+    // 展示中にカメラが抜けた・止まったら、見張り役が付け直す
+    const vt = stream.getVideoTracks()[0];
+    if (vt) vt.addEventListener('ended', () => { console.warn('カメラの映像が途切れました'); });
 
     // 権限取得後に一覧を更新し、実際に使用中のカメラを選択状態にする
     try {
@@ -1443,9 +1466,11 @@ async function startCamera() {
         pokeDock();
         requestWakeLock();
         ensureModels();
+        return true;
     } catch (e) {
         console.error(e);
-        alert("Camera Error: " + e.message);
+        notify("Camera Error: " + e.message);
+        return false;
     }
 }
 
@@ -1591,8 +1616,11 @@ function loop() {
         lastShape = now;
         try {
             processFrame();
+            exhibit.errors = 0;
+            exhibit.lastProcessed = now;
         } catch (e) {
             console.error('Processing Error:', e);
+            exhibit.errors++;
         }
         fpsFrames++;
     }
@@ -1762,11 +1790,279 @@ document.addEventListener('keydown', (e) => {
         case ' ': e.preventDefault(); toggleFreeze(); break;
         case 's': exportSVG(); break;
         case 'f': toggleFullscreen(); break;
+        case 'e': setExhibit(!exhibit.on); break;
+        case 'v': toggleRecording(); break;
         case 'r': params.refShow = !params.refShow; saveParams(); refreshGUI(); break;
         case 'escape': closeMenu(); if (gui) gui.hide(); break;
         default: return;
     }
 });
+
+// ----------------------------------------------------------------------------
+// 展示モード — 何時間つけっぱなしでも止まらないように、自分で見張って立て直す
+//   ・三点ボタン・設定・カーソルを出さない。開始ボタンなしで自動で始まる
+//   ・カメラが抜けた／映像が止まった → カメラを付け直す
+//   ・処理のエラーが続く／処理が止まった → MediaPipe のモデルを作り直す
+//   ・画面のスリープ防止（Wake Lock）を取り直す。静止（FREEZE）は解除する
+//   ・数時間ごとに、誰も映っていないときだけページを読み込み直す（メモリをきれいにする）。
+//     読み込み直すと API の全画面は解けるので、ウィンドウ自体が全画面（⌃⌘F／キオスク）のときだけ行う
+//   E キーで入る／出る。URL の末尾に ?exhibit を付けて開くと、最初から展示モードで始まる
+// ----------------------------------------------------------------------------
+
+const EXHIBIT_KEY = 'substantially.exhibit';
+const exhibit = { on: false, errors: 0, lastProcessed: 0, lastVT: -1, lastVTAt: 0, busy: false, lastTry: 0, emptySince: 0, loadedAt: performance.now() };
+
+function notify(msg) {
+    if (exhibit.on) { console.warn(msg); return; } // 展示中はダイアログで止めない
+    alert(msg);
+}
+
+function setExhibit(on) {
+    exhibit.on = on;
+    try { localStorage.setItem(EXHIBIT_KEY, on ? '1' : '0'); } catch (e) { }
+    document.body.classList.toggle('exhibit', on);
+    document.body.classList.toggle('ui-hidden', on);
+    const btn = document.getElementById('exhibitBtn');
+    if (btn) btn.classList.toggle('active', on);
+    if (on) {
+        closeMenu();
+        if (gui) gui.hide();
+        toggleFreeze(false);
+        exhibit.lastVTAt = performance.now();
+        exhibit.lastProcessed = performance.now();
+        if (!state.streaming) startCamera();
+    } else {
+        showBadge('展示モードを終了しました', 2000);
+    }
+}
+
+async function restartCamera(reason) {
+    if (exhibit.busy) return;
+    exhibit.busy = true;
+    exhibit.lastTry = performance.now();
+    console.warn('カメラを付け直します：' + reason);
+    try {
+        stopCamera();
+        await new Promise(r => setTimeout(r, 800));
+        await getCameras(); // 抜き差しで ID が変わっても、カメラの名前で選び直す
+        await startCamera();
+    } catch (e) {
+        console.error(e);
+    } finally {
+        exhibit.lastVTAt = performance.now();
+        exhibit.lastProcessed = performance.now();
+        exhibit.busy = false;
+    }
+}
+
+async function rebuildModels(reason) {
+    if (exhibit.busy || modelLoading) return;
+    exhibit.busy = true;
+    console.warn('モデルを作り直します：' + reason);
+    try {
+        for (const m of [segmenter, poseLandmarker, faceLandmarker]) { try { if (m) m.close(); } catch (e) { } }
+        segmenter = poseLandmarker = faceLandmarker = null;
+        poseModelLoaded = null;
+        classConf = null; tracks = []; poseCache = null; faceCache = null;
+        state.lastTs = 0;
+        await ensureModels();
+    } finally {
+        exhibit.errors = 0;
+        exhibit.lastProcessed = performance.now();
+        exhibit.busy = false;
+    }
+}
+
+function windowIsFullScreen() {
+    return window.innerWidth >= screen.width - 2 && window.innerHeight >= screen.height - 2;
+}
+
+setInterval(() => {
+    if (!exhibit.on || exhibit.busy || !state.opencvReady) return;
+    const now = performance.now();
+    if (state.frozen) toggleFreeze(false);
+    document.body.classList.add('ui-hidden');
+
+    // カメラ
+    const tr = video.srcObject && video.srcObject.getVideoTracks()[0];
+    if (!state.streaming || !tr || tr.readyState === 'ended') {
+        if (now - exhibit.lastTry > 5000) restartCamera('カメラが動いていない');
+        return;
+    }
+    // 選んであるカメラ（ニコンなど）が戻ってきたら、そちらに切り替える
+    const want = cameraSelect && cameraSelect.value;
+    const active = tr.getSettings ? tr.getSettings().deviceId : '';
+    if (want && active && want !== active && now - exhibit.lastTry > 5000) { restartCamera('選んであるカメラに戻す'); return; }
+    if (video.paused) video.play().catch(() => { });
+    if (video.currentTime !== exhibit.lastVT) { exhibit.lastVT = video.currentTime; exhibit.lastVTAt = now; }
+    else if (now - exhibit.lastVTAt > 8000) { restartCamera('映像が止まった'); return; }
+
+    // 処理
+    if (exhibit.errors >= 30) { rebuildModels('エラーが続いた'); return; }
+    if (modelsReady() && now - exhibit.lastProcessed > 15000 && document.visibilityState === 'visible') {
+        rebuildModels('処理が止まった'); return;
+    }
+    if (!modelsReady() && !modelLoading) ensureModels();
+
+    // スリープ防止
+    if (document.visibilityState === 'visible' && (!wakeLock || wakeLock.released)) requestWakeLock();
+
+    // 定期的な読み込み直し（誰も映っていない間だけ・録画中はしない）
+    if (figures.length) exhibit.emptySince = 0;
+    else if (!exhibit.emptySince) exhibit.emptySince = now;
+    const hours = params.exhibitReloadH;
+    let heavy = false;
+    if (performance.memory && performance.memory.jsHeapSizeLimit) {
+        heavy = performance.memory.usedJSHeapSize > performance.memory.jsHeapSizeLimit * 0.8;
+    }
+    const due = (hours > 0 && now - exhibit.loadedAt > hours * 3600e3) || heavy;
+    if (due && !rec.mr && exhibit.emptySince && now - exhibit.emptySince > 5000 &&
+        !document.fullscreenElement && windowIsFullScreen()) {
+        const u = new URL(location.href);
+        u.searchParams.set('exhibit', '');
+        location.replace(u.toString());
+    }
+}, 2000);
+
+// ----------------------------------------------------------------------------
+// 録画 — 画面を撮るのではなく、描いている canvas をそのまま動画にする（UI は映らない）。
+// 画面と同じ解像度（Retina なら 2 倍）・最大 60fps・高いビットレートで、画質をなるべく落とさない。
+// Chrome / Edge では保存先を先に選び、録りながら直接ファイルに書き込む（長時間でもメモリを使わない）
+// ----------------------------------------------------------------------------
+
+const rec = { mr: null, stream: null, writable: null, chunks: [], start: 0, mime: '', ext: '', pending: Promise.resolve(), timer: null };
+
+function recTime() {
+    const t = Math.floor((performance.now() - rec.start) / 1000);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(Math.floor(t / 3600))}:${p(Math.floor(t / 60) % 60)}:${p(t % 60)}`;
+}
+
+function pickRecMime() {
+    if (!window.MediaRecorder) return '';
+    const list = [
+        'video/mp4;codecs=avc1.640034', // H.264 High（QuickTime・Premiere でそのまま開ける）
+        'video/mp4;codecs=avc1',
+        'video/mp4',
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm',
+    ];
+    return list.find(m => MediaRecorder.isTypeSupported(m)) || '';
+}
+
+async function startRecording() {
+    if (rec.mr) return;
+    const mime = pickRecMime();
+    if (!mime) { notify('このブラウザでは録画できません（Chrome を使ってください）'); return; }
+    rec.mime = mime;
+    rec.ext = mime.startsWith('video/mp4') ? 'mp4' : 'webm';
+    const name = `substantially_${timestamp()}.${rec.ext}`;
+    rec.writable = null;
+    rec.chunks = [];
+    if (window.showSaveFilePicker) {
+        try {
+            const handle = await window.showSaveFilePicker({
+                suggestedName: name,
+                types: [{ description: 'Video', accept: { [mime.split(';')[0]]: ['.' + rec.ext] } }],
+            });
+            rec.writable = await handle.createWritable();
+        } catch (e) {
+            if (e.name === 'AbortError') return; // 保存先を選ばなかった → 録画しない
+            console.warn('保存先に直接書き込めないため、録画後にダウンロードします', e);
+        }
+    }
+    rec.name = name;
+    rec.stream = canvas.captureStream(60);
+    // 線画は圧縮しやすいが、細い斜めの線と針の先をつぶさないよう高めに取る（画素数に比例、16〜80 Mbps）
+    const bps = Math.round(Math.min(80e6, Math.max(16e6, canvas.width * canvas.height * 60 * 0.12)));
+    let mr;
+    try {
+        mr = new MediaRecorder(rec.stream, { mimeType: mime, videoBitsPerSecond: bps });
+    } catch (e) {
+        rec.stream.getTracks().forEach(t => t.stop());
+        if (rec.writable) { try { await rec.writable.abort(); } catch (_) { } }
+        notify('録画を始められませんでした：' + e.message);
+        return;
+    }
+    rec.pending = Promise.resolve();
+    mr.ondataavailable = (e) => {
+        if (!e.data || !e.data.size) return;
+        if (rec.writable) {
+            const w = rec.writable;
+            rec.pending = rec.pending.then(() => w.write(e.data)).catch(err => console.error('録画の書き込みに失敗しました', err));
+        } else rec.chunks.push(e.data);
+    };
+    mr.onstop = async () => {
+        rec.stream.getTracks().forEach(t => t.stop());
+        if (rec.writable) {
+            await rec.pending;
+            try { await rec.writable.close(); } catch (e) { console.error(e); }
+        } else {
+            const blob = new Blob(rec.chunks, { type: rec.mime.split(';')[0] });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = rec.name;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 10000);
+        }
+        rec.chunks = [];
+        rec.writable = null;
+        rec.mr = null;
+        clearInterval(rec.timer);
+        document.body.classList.remove('recording');
+        const btn = document.getElementById('recBtn');
+        if (btn) { btn.classList.remove('active'); btn.textContent = 'REC'; }
+        showBadge(`録画を保存しました（${rec.name}）`, 3000);
+    };
+    mr.onerror = (e) => { console.error('録画エラー', e); try { mr.stop(); } catch (_) { } };
+    rec.mr = mr;
+    rec.start = performance.now();
+    mr.start(1000); // 1秒ごとに書き出す
+    document.body.classList.add('recording');
+    const btn = document.getElementById('recBtn');
+    if (btn) { btn.classList.add('active'); btn.textContent = 'STOP REC'; }
+    rec.timer = setInterval(updateBadge, 500);
+    updateBadge();
+    console.log(`録画開始：${canvas.width}×${canvas.height} / ${mime} / ${(bps / 1e6).toFixed(0)} Mbps`);
+}
+
+function stopRecording() {
+    if (rec.mr && rec.mr.state !== 'inactive') rec.mr.stop();
+}
+
+function toggleRecording() {
+    if (rec.mr) stopRecording(); else startRecording();
+}
+
+// 録画中にページを閉じそうになったら確認する（ファイルが壊れないように）
+window.addEventListener('beforeunload', (e) => {
+    if (rec.mr) { e.preventDefault(); e.returnValue = ''; }
+});
+
+document.getElementById('recBtn').addEventListener('click', () => { closeMenu(); toggleRecording(); });
+document.getElementById('exhibitBtn').addEventListener('click', () => setExhibit(!exhibit.on));
+
+// ?exhibit を付けて開いた、または前回展示モードのまま閉じた → 準備ができ次第、自動で始める
+(function autoExhibit() {
+    let want = new URLSearchParams(location.search).has('exhibit');
+    try { want = want || localStorage.getItem(EXHIBIT_KEY) === '1'; } catch (e) { }
+    if (!want) return;
+    document.body.classList.add('exhibit', 'ui-hidden');
+    const wait = () => {
+        if (!state.opencvReady) return setTimeout(wait, 300);
+        setExhibit(true);
+    };
+    wait();
+})();
+
+// 素材（モデル・OpenCV・フォント）を手元に保存し、ネットが切れても読み込み直せるようにする
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+    navigator.serviceWorker.register('sw.js').catch(e => console.warn('Service Worker を登録できませんでした', e));
+}
 
 // ----------------------------------------------------------------------------
 // 調整パネル（lil-gui）
@@ -1802,7 +2098,9 @@ function buildGUI() {
     fMask.add(params, 'openSize', 0, 15, 1).name('ノイズ除去');
     fMask.add(params, 'closeSize', 0, 25, 1).name('すき間埋め');
     fMask.add(params, 'smoothing', 0, 0.95, 0.01).name('平滑化');
-    fMask.add(params, 'shapeFps', 2, 30, 1).name('形の更新（fps）');
+    fMask.add(params, 'shapeFps', 2, 60, 1).name('形の更新（fps）');
+    fMask.add(params, 'alternate').name('骨格と顔を交互に検出（軽く・滑らかに）');
+    fMask.add(params, 'exhibitReloadH', 0, 24, 1).name('展示：再読み込みの間隔（時間）');
 
     const fOuter = gui.addFolder('③ 外側の輪郭');
     fOuter.add(params, 'outerEpsPct', 0.1, 3, 0.05).name('直線化（身長の%）');
