@@ -43,6 +43,7 @@ const DEFAULTS = {
     lineHoldMs: 300,       // 見えなくなった線を、この時間は描き続ける（点滅を防ぐ）
     snapPct: 1.5,          // 角の位置が前のフレームからこれ以内（人の大きさの %）しか動いていなければ、前の位置に寄せる
     snapBlend: 0.6,        // 寄せる強さ
+    stillPct: 40,          // 前のフレームからの動きが線の太さのこの % 未満なら、まったく動かさない（静止しているものを静止させる）
     exhibitReloadH: 6,     // 展示モードで、何時間ごとにページを読み込み直すか（0 = しない）       // 骨格と顔の検出を1フレームおきに交互に行い、1フレームの処理を軽くする（動きが滑らかになる）          // パスの形を更新する頻度の上限（処理が間に合う限り毎フレーム）
     // ③ 外側の輪郭
     outerEpsPct: 1.2,      // 直線化の強さ（人物の高さに対する %）
@@ -88,7 +89,7 @@ const DEFAULTS = {
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v23';
+const PARAMS_KEY = 'substantially.params.v24';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -445,7 +446,12 @@ function updateTracks(frameMasks) {
         if (best && bestD <= 0.25) {
             used.add(best);
             const m = best.mask, cur = fm.mask;
-            for (let i = 0; i < m.length; i++) m[i] = m[i] * a + cur[i] * (1 - a);
+            // 変化の小さい画素（静止している所の縁のノイズ）は強くなじませ、大きく変わった画素（動いた所）はすぐ追う
+            const aStill = Math.max(a, 0.8);
+            for (let i = 0; i < m.length; i++) {
+                const k = Math.abs(cur[i] - m[i]) < 0.35 ? aStill : a;
+                m[i] = m[i] * k + cur[i] * (1 - k);
+            }
             best.anchor = fm.anchor;
             best.lm = fm.lm || null;
             best.center = c;
@@ -801,12 +807,23 @@ function abstractPts(pts, closed, ax, size) {
 //   ・前のフレームの近い線と対応づけ、点の位置を前の位置となじませる
 //   ・新しく出てきた線は、数フレーム続いてから描く
 //   ・消えた線は、少しの間そのまま描き続ける（人の動きに合わせて一緒に動かす）
+// 静止とみなす動きの大きさ（映像の高さ＝1）
+function stillDist() { return lineWidthN() * params.stillPct / 100; }
+// 人の重心の動き。重心は切り抜きのノイズで毎フレーム少し揺れるので、小さな動きは 0 にする（画面が揺れて見えないように）
+function centerShift(track, key) {
+    const c = track.center || { x: 0, y: 0 };
+    const pc = track[key];
+    if (!pc) { track[key] = { x: c.x, y: c.y }; return [0, 0]; }
+    const dx = c.x - pc.x, dy = c.y - pc.y;
+    if (Math.hypot(dx, dy) < stillDist()) return [0, 0]; // 基準は動かさない（ゆっくりした動きは積み重なってから反映）
+    track[key] = { x: c.x, y: c.y };
+    return [dx, dy];
+}
+
 function steadyLines(track, lines, ax, sN) {
     const now = performance.now();
-    const c = track.center || { x: 0, y: 0 };
-    const pc = track.lineC || c;
-    const dx = c.x - pc.x, dy = c.y - pc.y;
-    track.lineC = { x: c.x, y: c.y };
+    const [dx, dy] = centerShift(track, 'lineC');
+    const still = stillDist();
     // 対応づける距離は人の大きさで決める（近づいて細かく描くときも、同じ線を同じ線として扱えるように）
     const tol = Math.max(0.015, (track.scale || sN) * 0.05);
     const a = params.lineSteady;
@@ -832,7 +849,11 @@ function steadyLines(track, lines, ax, sN) {
                 // 開いた線は向きが逆になっていることがあるので、近いほうの向きで混ぜる
                 let ref = best.pts;
                 if (!l.closed && d(pts[0], ref[0]) > d(pts[0], ref[ref.length - 1])) ref = ref.slice().reverse();
-                pts = pts.map((p, i) => [ref[i][0] * a + p[0] * (1 - a), ref[i][1] * a + p[1] * (1 - a)]);
+                // どの点もほとんど動いていなければ、前の線をそのまま使う（静止しているものの線が震えない）
+                let move = 0;
+                for (let i = 0; i < pts.length; i++) move = Math.max(move, d(pts[i], ref[i]));
+                if (move < still) pts = ref.map(p => p.slice());
+                else pts = pts.map((p, i) => [ref[i][0] * a + p[0] * (1 - a), ref[i][1] * a + p[1] * (1 - a)]);
             }
         }
         mem.push({ pts, closed: l.closed, eye: l.eye, mid: mid(pts), age, seen: now });
@@ -847,12 +868,10 @@ function steadyLines(track, lines, ax, sN) {
 
 // 1本の線の角を、前のフレームの近い角に寄せる（輪郭の直線化で角の位置が毎フレーム揺れるのを抑える）
 function snapPath(track, path, ax, sN) {
-    const c = track.center || { x: 0, y: 0 };
-    const pc = track.pathC || c;
-    const dx = c.x - pc.x, dy = c.y - pc.y;
-    track.pathC = { x: c.x, y: c.y };
+    const [dx, dy] = centerShift(track, 'pathC');
+    const still = stillDist();
     const prev = track.prevPath;
-    const tol = sN * params.snapPct / 100, b = params.snapBlend;
+    const tol = Math.max(sN * params.snapPct / 100, stillDist() * 1.5), b = params.snapBlend;
     let out = path;
     if (prev && prev.length && b > 0) {
         // 前の角を格子に入れて、近いものだけを探す
@@ -875,7 +894,8 @@ function snapPath(track, path, ax, sN) {
                 }
             }
             if (!best) return p;
-            const np = [best[0] * b + p[0] * (1 - b), best[1] * b + p[1] * (1 - b)];
+            // ほとんど動いていない角は、前の位置のまま（静止）。それ以上動いた角だけ、なじませながら動かす
+            const np = bd < still ? [best[0], best[1]] : [best[0] * b + p[0] * (1 - b), best[1] * b + p[1] * (1 - b)];
             if (p.eye) np.eye = p.eye;
             return np;
         });
@@ -1159,8 +1179,8 @@ function faceFromImage(lm, vw, vh, ax) {
 
         // 輪郭：頭の中のエッジ（長いものだけ）。陰影の形の縁と重なるエッジは二重になるので捨てる
         const lwPx = lineWidthN() * vh * k; // 描く線の太さ（切り出し画像の px）
-        // 遠くて顔が線の太さに比べて小さいと、顔の中の線は黒く塗りつぶしたようになり、かえって分からなくなる。
-        // そのときは顔の中は描かず、頭の外形だけにする
+        // 遠くて顔が線の太さに比べて小さいと、顔の中の線を全部描くと黒く塗りつぶしたようになる。
+        // そのときは、目（まぶたの線）と口だけを、1本の直線ずつで描く（顔は消さない）
         const tinyFace = fPx < lwPx * 6;
         const rim = M(new cv.Mat());
         cv.morphologyEx(dark, rim, cv.MORPH_GRADIENT, getKernel(3));
@@ -1288,7 +1308,16 @@ function faceFromImage(lm, vw, vh, ax) {
         }
         items.sort((p, q) => q.len - p.len);
         // 目・鼻・口は前のフレームの線となじませて、ちらつきを抑える
-        if (!tinyFace) for (const it of steadyZones(zoneItems.map(z => ({ ...z, pts: z.pts.map(toVideo) })), base, ax)) feats.push(it);
+        const zoneUse = tinyFace
+            ? zoneItems.filter(z => z.zone === 'eyeR' || z.zone === 'eyeL' || z.zone === 'mouth')
+                .map(z => {
+                    // いちばん左と右の点を結ぶ 1 本の直線（傾き・長さは陰影の形のまま）
+                    let l = z.pts[0], r = z.pts[0];
+                    for (const p of z.pts) { if (p[0] < l[0]) l = p; if (p[0] > r[0]) r = p; }
+                    return { ...z, closed: false, pts: [l, r] };
+                })
+            : zoneItems;
+        for (const it of steadyZones(zoneUse.map(z => ({ ...z, pts: z.pts.map(toVideo) })), base, ax)) feats.push(it);
         if (!tinyFace) for (const it of items.slice(0, Math.max(0, faceMax - zoneItems.length))) feats.push({ pts: it.pts.map(toVideo), closed: it.closed });
 
         // 頭の範囲（体の内側の線のうち、ここに入るものは使わない）
@@ -1315,14 +1344,18 @@ const FACE_ZONES = [
 let faceMemory = [];
 function steadyZones(zones, base, ax) {
     const now = performance.now();
-    const [cx, cy] = base.center, fh = base.faceH || 0.1;
-    const toRel = ([x, y]) => [(x - cx) * ax / fh, (y - cy) / fh];
-    const toAbs = ([u, v]) => [cx + u * fh / ax, cy + v * fh];
+    let [cx, cy] = base.center, fh = base.faceH || 0.1;
     let mem = null, md = 0.5;
     for (const m of faceMemory) {
         const d = Math.hypot((m.cx - cx) * ax, m.cy - cy) / fh;
         if (now - m.at < 600 && d < md) { md = d; mem = m; }
     }
+    // 顔の位置・大きさの検出は毎回少し揺れる。ほとんど動いていなければ前の基準をそのまま使う
+    if (mem && Math.hypot((mem.cx - cx) * ax, mem.cy - cy) < stillDist() && Math.abs(mem.fh / fh - 1) < 0.04) {
+        cx = mem.cx; cy = mem.cy; fh = mem.fh;
+    }
+    const toRel = ([x, y]) => [(x - cx) * ax / fh, (y - cy) / fh];
+    const toAbs = ([u, v]) => [cx + u * fh / ax, cy + v * fh];
     const a = params.faceSteady;
     const out = [];
     const store = {};
@@ -1330,13 +1363,18 @@ function steadyZones(zones, base, ax) {
         let rel = z.pts.map(toRel);
         const prev = mem && mem.zones[z.zone];
         if (prev && prev.closed === z.closed && prev.rel.length === rel.length) {
-            rel = rel.map((p, i) => [prev.rel[i][0] * a + p[0] * (1 - a), prev.rel[i][1] * a + p[1] * (1 - a)]);
+            // ほとんど動いていなければ前の線のまま（止まっている顔の目・口が震えない）
+            let move = 0;
+            for (let i = 0; i < rel.length; i++) move = Math.max(move, Math.hypot(rel[i][0] - prev.rel[i][0], rel[i][1] - prev.rel[i][1]));
+            const still = stillDist() / fh * 0.6;
+            rel = move < still ? prev.rel.map(p => p.slice())
+                : rel.map((p, i) => [prev.rel[i][0] * a + p[0] * (1 - a), prev.rel[i][1] * a + p[1] * (1 - a)]);
         }
         store[z.zone] = { rel, closed: z.closed };
         out.push({ pts: rel.map(toAbs), closed: z.closed, eye: z.eye });
     }
     if (mem) faceMemory.splice(faceMemory.indexOf(mem), 1);
-    faceMemory.push({ cx, cy, at: now, zones: store });
+    faceMemory.push({ cx, cy, fh, at: now, zones: store });
     faceMemory = faceMemory.filter(m => now - m.at < 600).slice(-8);
     return out;
 }
@@ -1750,6 +1788,7 @@ function processFrame() {
                     if (d < bd) { bd = d; best = o; }
                 }
                 f.vel = best ? [(f.center[0] - best.center[0]) / 2, (f.center[1] - best.center[1]) / 2] : [0, 0];
+                if (Math.hypot(f.vel[0], f.vel[1]) < stillDist() * 0.5) f.vel = [0, 0]; // 止まっている顔は先に進めない（揺れの原因）
             }
             faceCache = faces;
         }
@@ -2646,6 +2685,7 @@ function buildGUI() {
     fInner.add(params, 'lineHoldMs', 0, 1000, 50).name('消えた線を残す時間（ms）');
     fInner.add(params, 'snapPct', 0, 5, 0.1).name('角を前の位置に寄せる範囲（%）');
     fInner.add(params, 'snapBlend', 0, 0.9, 0.05).name('角を寄せる強さ');
+    fInner.add(params, 'stillPct', 0, 150, 5).name('静止とみなす動き（線の太さの%）');
     fInner.add(params, 'eyeLineRatio', 0, 5, 0.1).name('細長い形を線にする比（0で囲む）');
     fInner.add(params, 'faceLocal', 1, 25, 0.5).name('顔の細かな陰影（小さいほど多い）');
     fInner.add(params, 'faceShadow', 0, 2.5, 0.05).name('頭の陰影のしきい値');
