@@ -80,7 +80,10 @@ const DEFAULTS = {
     nearDetail: 0.7,       // 近づくほど細かく、離れるほど抽象的にする強さ（0 = 距離によらず同じ抽象度、1 = 画面上の細かさが一定）
     abstraction: 1,        // 抽象度（直線化の強さ・まとめる線分の長さにかける倍率）
     minSegPct: 1.1,        // これより短い線分はまとめて、長い直線だけにする（その人の高さに対する %）
-    spikeAngle: 8,         // これより鈍い角でトンガリ（miter の針）が出る。8° ≒ miterLimit 14（11.5° = 10 が Illustrator 標準）
+    spikeAngle: 2,         // これより鈍い角でトンガリ（miter の針）が出る（ほぼすべての鋭角で針を出し、長さは spikeMax で抑える）
+    spikeMax: 3.5,         // トンガリ（針）の長さの上限（線の太さの何倍か）。参考画像の針は線の太さの 3〜5 倍ほど
+    strokeTip: 14,         // 内側の線の端を、この角度（°）の細い針にして終える（参考画像の線の端は鋭くとがる。0 = 平らな端）
+    tipKeep: 50,           // 輪郭のこの角度（°）より鋭くとがった所（指先・髪の毛先・靴の先・襟）は、直線化しても残す
     mergeAngle: 6,         // これより小さい折れは1本の直線にまとめる（°）
     mirror: true,
     zoom: 1.0,
@@ -89,7 +92,7 @@ const DEFAULTS = {
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v24';
+const PARAMS_KEY = 'substantially.params.v25';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -572,6 +575,50 @@ function approxPoly(contour, eps, w, h) {
     return pts;
 }
 
+// 輪郭を直線化するとき、鋭くとがった所（指先・髪の毛先・靴の先・襟・股や脇の切れ込み）は残す。
+// 参考画像では、細かい部位はこの「とがった先」の鋭い針で繊細に表されている。
+// まず輪郭の点ごとに、前後 k 点との角度を測って鋭い所を探し、そこを必ず通るように区間ごとに直線化する
+function approxKeepTips(contour, eps, w, h, lwPx) {
+    const raw = contourPoints(contour);
+    const n = raw.length;
+    if (n < 12 || !(params.tipKeep > 0)) return approxPoly(contour, eps, w, h);
+    const k = Math.max(3, Math.round(lwPx * 1.5));
+    if (n < k * 4) return approxPoly(contour, eps, w, h);
+    const lim = params.tipKeep * Math.PI / 180;
+    const ang = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+        const p = raw[i], a = raw[(i - k + n) % n], b = raw[(i + k) % n];
+        const ux = a[0] - p[0], uy = a[1] - p[1], vx = b[0] - p[0], vy = b[1] - p[1];
+        const lu = Math.hypot(ux, uy), lv = Math.hypot(vx, vy);
+        ang[i] = lu > 0 && lv > 0 ? Math.acos(Math.max(-1, Math.min(1, (ux * vx + uy * vy) / (lu * lv)))) : Math.PI;
+    }
+    const keep = [];
+    for (let i = 0; i < n; i++) {
+        if (ang[i] >= lim) continue;
+        let isMin = true; // 前後 k 点の中でいちばん鋭い点だけ
+        for (let j = -k; j <= k && isMin; j++) if (j && ang[(i + j + n) % n] < ang[i]) isMin = false;
+        if (!isMin) continue;
+        // 小さすぎるとがり（ノイズ）は残さない：先端と前後の点の中点の距離
+        const a = raw[(i - k + n) % n], b = raw[(i + k) % n];
+        const depth = Math.hypot(raw[i][0] - (a[0] + b[0]) / 2, raw[i][1] - (a[1] + b[1]) / 2);
+        if (depth >= lwPx * 1.2) keep.push(i);
+    }
+    if (!keep.length) return approxPoly(contour, eps, w, h);
+    if (keep.length === 1) keep.push((keep[0] + (n >> 1)) % n);
+    const out = [];
+    for (let s2 = 0; s2 < keep.length; s2++) {
+        const i0 = keep[s2], i1 = keep[(s2 + 1) % keep.length];
+        const seg = [];
+        for (let j = i0; ; j = (j + 1) % n) { seg.push(raw[j]); if (j === i1) break; if (seg.length > n) break; }
+        const sp = simplifyOpen(seg, eps);
+        for (let j = 0; j < sp.length - 1; j++) out.push(sp[j]); // 区間の終わりは次の区間の始まり
+    }
+    if (out.length < 3) return approxPoly(contour, eps, w, h);
+    const pts = out.map(([x, y]) => [(x + 0.5) / w, (y + 0.5) / h]);
+    pts.tips = new Set(keep.map(i => (raw[i][0] + 0.5) / w + ',' + (raw[i][1] + 0.5) / h));
+    return pts;
+}
+
 // 開いた線のダグラス・ポイカー法（直線化）
 function simplifyOpen(pts, eps) {
     const n = pts.length;
@@ -776,9 +823,11 @@ function selectInner(items, max = params.innerMax) {
 function abstractPts(pts, closed, ax, size) {
     const minSeg = params.minSegPct / 100 * size * params.abstraction;
     const len = (p, q) => Math.hypot((p[0] - q[0]) * ax, p[1] - q[1]);
+    const tips = pts.tips; // 残すとがった先（approxKeepTips）
+    const isTip = (p) => !!(tips && tips.has(p[0] + ',' + p[1]));
     let out = [pts[0]];
     for (let k = 1; k < pts.length; k++) {
-        if (len(pts[k], out[out.length - 1]) >= minSeg || (!closed && k === pts.length - 1)) out.push(pts[k]);
+        if (isTip(pts[k]) || len(pts[k], out[out.length - 1]) >= minSeg || (!closed && k === pts.length - 1)) out.push(pts[k]);
     }
     if (closed && out.length > 2 && len(out[out.length - 1], out[0]) < minSeg) out.pop();
     const lim = params.mergeAngle * Math.PI / 180;
@@ -792,7 +841,7 @@ function abstractPts(pts, closed, ax, size) {
             const A = out[(k - 1 + n) % n], B = out[k], C = out[(k + 1) % n];
             const ux = (B[0] - A[0]) * ax, uy = B[1] - A[1], vx = (C[0] - B[0]) * ax, vy = C[1] - B[1];
             const turn = Math.abs(Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy));
-            if (turn < lim && !changed) { changed = true; continue; } // 1回に1点ずつ消す
+            if (turn < lim && !changed && !isTip(B)) { changed = true; continue; } // 1回に1点ずつ消す
             keep.push(B);
         }
         out = keep;
@@ -949,7 +998,21 @@ function linkFigure(contours, lines, ax) {
             for (let k = 0; k <= n; k++) seq.push(el.pts[(el.vi + k) % n].slice());
         } else {
             const fwd = el.vi === 0 ? el.pts : el.pts.slice().reverse();
-            seq = fwd.concat(fwd.slice(0, -1).reverse()).map(q => q.slice()); // 往復（同じ線をなぞって戻る）
+            const back = fwd.slice(0, -1).reverse().map(q => q.slice());
+            // 先端で真後ろに折り返すと端が平らになるので、戻りの最初の点を少し横にずらして、
+            // 先端を細い鋭角にする（miter の針になり、参考画像のように線の端がとがる）
+            // 横にずらすのは先端のごく近く（線の太さの数倍）だけ。長い区間をずらすと黒いくさび形になる
+            if (params.strokeTip > 0 && back.length) {
+                const E = fwd[fwd.length - 1], P = back[0];
+                const dx = (P[0] - E[0]) * ax, dy = P[1] - E[1], L = Math.hypot(dx, dy);
+                const d = Math.min(L * 0.4, lineWidthN() * 2.5);
+                if (L > 0 && d > 0) {
+                    const off = d * Math.tan(params.strokeTip * Math.PI / 180);
+                    const T = [E[0] + (dx / L * d - dy / L * off) / ax, E[1] + dy / L * d + dx / L * off];
+                    back.unshift(T);
+                }
+            }
+            seq = fwd.map(q => q.slice()).concat(back); // 往復（同じ線をなぞって戻る）
         }
         if (el.eye) for (const q of seq) q.eye = el.eye;
         seq.push(el.at.slice());
@@ -1610,7 +1673,7 @@ function trackToFigure(track, w, h, faces) {
     for (let i = 0; i < contours.size(); i++) {
         if (H[i * 4 + 3] !== -1) continue;
         const c = contours.get(i);
-        const outer = Math.abs(cv.contourArea(c)) >= minA ? approxPoly(c, eps, w, h) : null;
+        const outer = Math.abs(cv.contourArea(c)) >= minA ? approxKeepTips(c, eps, w, h, lineWidthN() * h) : null;
         c.delete();
         if (!outer) continue;
         const holes = [];
@@ -2070,6 +2133,32 @@ resizeCanvas();
 const INK = '#000000';    // 線は黒で固定
 const PAPER = '#ffffff';  // 背景は白で固定
 
+// 鋭い角の針（miter）が長くなりすぎないよう、角の点を角の内側へ少し引き込んで、針の先が
+// 「角の位置 + 線の太さ × spikeMax」より先に出ないようにする。点はピクセル座標、lw は線の太さ（px）
+function capSpikes(pts, lw) {
+    const n = pts.length;
+    if (n < 3 || !(params.spikeMax > 0)) return pts;
+    const Lmax = lw * params.spikeMax;
+    const out = pts.map(p => p.slice());
+    for (let k = 1; k < n - 1; k++) {
+        const B = pts[k], A = pts[k - 1], C = pts[k + 1];
+        let ux = A[0] - B[0], uy = A[1] - B[1], wx = C[0] - B[0], wy = C[1] - B[1];
+        const lu = Math.hypot(ux, uy), lw2 = Math.hypot(wx, wy);
+        if (!(lu > 0 && lw2 > 0)) continue;
+        ux /= lu; uy /= lu; wx /= lw2; wy /= lw2;
+        const cos = Math.max(-1, Math.min(1, ux * wx + uy * wy));
+        const th = Math.acos(cos); // 角の内側の角度（0 = 真後ろに折り返す）
+        const ext = (lw / 2) / Math.max(1e-3, Math.sin(th / 2)); // 針の先が角の点から出る長さ
+        if (ext <= Lmax) continue;
+        let bx = ux + wx, by = uy + wy, bl = Math.hypot(bx, by);
+        if (bl < 1e-6) { bx = ux; by = uy; bl = 1; }
+        // 引き込みすぎて隣の点を越えないように
+        const sh = Math.min(ext - Lmax, Math.min(lu, lw2) * 0.45);
+        out[k] = [B[0] + bx / bl * sh, B[1] + by / bl * sh];
+    }
+    return out;
+}
+
 // トンガリが出る角度 → miterLimit（miter の長さ / 線の太さ = 1 / sin(角度/2)）
 function miterLimitFor(angleDeg) {
     return 1 / Math.sin(Math.max(0.5, angleDeg) * Math.PI / 360);
@@ -2127,12 +2216,11 @@ function render() {
             // 線の太さは全員・どの距離でも同じ（全身が映る距離での太さ）。前後の位置で変えない
             ctx.lineWidth = Math.max(1, Math.min(lineWidthN() * vh * sc,
                 ch * params.maxLinePct / 100));
-            const pts = f.path;
+            // 画面の座標にしてから、針の長さを抑える
+            const pts = capSpikes(f.path.map(p => [((mirror ? 1 - p[0] : p[0]) * vw) * sc + ox, p[1] * vh * sc + oy]), ctx.lineWidth);
             ctx.beginPath();
             for (let j = 0; j < pts.length; j++) {
-                const x = ((mirror ? 1 - pts[j][0] : pts[j][0]) * vw) * sc + ox;
-                const y = pts[j][1] * vh * sc + oy;
-                if (j === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                if (j === 0) ctx.moveTo(pts[j][0], pts[j][1]); else ctx.lineTo(pts[j][0], pts[j][1]);
             }
             ctx.closePath();
             ctx.stroke();
@@ -2215,11 +2303,14 @@ function exportSVG() {
     }
     const vw = state.vw, vh = state.vh;
     const f = (n) => (Math.round(n * 100) / 100).toString();
-    const pt = ([x, y]) => `${f((params.mirror ? 1 - x : x) * vw)} ${f(y * vh)}`;
+    const pt = ([x, y]) => `${f(x)} ${f(y)}`;
     // 画面で見えている太さを映像の座標に換算
     const maxW = (canvas.height * params.maxLinePct / 100) / (state.renderScale * (window.devicePixelRatio || 1));
-    const paths = figures.map((fig, i) =>
-        `    <path id="person_${i + 1}" stroke-width="${f(Math.min(lineWidthN() * vh, maxW))}" d="M ${fig.path.map(pt).join(' L ')} Z"/>`).join('\n');
+    const sw = Math.min(lineWidthN() * vh, maxW);
+    const paths = figures.map((fig, i) => {
+        const P = capSpikes(fig.path.map(([x, y]) => [(params.mirror ? 1 - x : x) * vw, y * vh]), sw);
+        return `    <path id="person_${i + 1}" stroke-width="${f(sw)}" d="M ${P.map(pt).join(' L ')} Z"/>`;
+    }).join('\n');
     const svg = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}">
   <g id="SUBSTANTIALLY" fill="none" stroke="${INK}" stroke-linejoin="miter" stroke-miterlimit="${f(miterLimitFor(params.spikeAngle))}" stroke-linecap="butt">
@@ -2707,7 +2798,10 @@ function buildGUI() {
     fLook.add(params, 'maxLinePct', 1, 20, 0.5).name('線の太さの上限（画面の%）');
     fLook.add(params, 'abstraction', 0.3, 3, 0.05).name('抽象度');
     fLook.add(params, 'minSegPct', 0, 4, 0.05).name('最短の線分（%）');
-    fLook.add(params, 'spikeAngle', 2, 60, 0.5).name('トンガリが出る角度（°）');
+    fLook.add(params, 'spikeAngle', 1, 60, 0.5).name('トンガリが出る角度（°）');
+    fLook.add(params, 'spikeMax', 0, 12, 0.5).name('トンガリの長さの上限（線の太さ×）');
+    fLook.add(params, 'strokeTip', 0, 40, 1).name('線の端のとがり（°）');
+    fLook.add(params, 'tipKeep', 0, 90, 5).name('輪郭のとがりを残す角度（°）');
     fLook.add(params, 'mergeAngle', 0, 30, 0.5).name('直線にまとめる折れ（°）');
     fLook.add(params, 'mirror').name('左右反転');
     fLook.add(params, 'zoom', 0.5, 2, 0.01).name('拡大');
