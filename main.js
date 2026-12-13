@@ -53,7 +53,9 @@ const DEFAULTS = {
     faceLocal: 7,          // 局所的な陰影とみなす暗さ（まわりより何段暗いか。小さいほど細かく拾う）
     faceAbsPct: 7,         // 顔の線の直線化（顔の大きさに対する %）。参考画像の顔は短い直線が数本だけ
     faceMax: 7,            // 頭（髪＋顔）の中の線の上限
-    eyeLineRatio: 1.4,     // 顔の中で、長さが幅のこの倍以上の暗い形は1本の直線で表す（0 で囲む）
+    eyeLineRatio: 1.4,
+    faceZoneK: 0.7,        // 目・鼻・口の辺りで、まわりより暗いとみなす度合い（辺りの平均から標準偏差の何倍暗いか）
+    faceSteady: 0.5,       // 目・鼻・口の線を前のフレームとなじませる割合（0 = なじませない）     // 顔の中で、長さが幅のこの倍以上の暗い形は1本の直線で表す（0 で囲む）
     innerEpsPct: 0.9,      // 内側の線の直線化（人物の高さに対する %）
     edgeMinLenPct: 8,      // これより短いエッジは捨てる（人物の高さに対する %）
     edgeLow: 40,           // Canny のしきい値
@@ -75,7 +77,7 @@ const DEFAULTS = {
     refIndex: 21,
     refOpacity: 0.35,
 };
-const PARAMS_KEY = 'substantially.params.v17';
+const PARAMS_KEY = 'substantially.params.v18';
 
 function loadParams() {
     const p = { ...DEFAULTS };
@@ -998,6 +1000,70 @@ function faceFromImage(lm, vw, vh, ax) {
             if (pts.length >= 2) items.push({ pts, closed: false, len: len * 0.7 }); // 陰影の形を優先
         }
 
+        // 目・鼻・口：その辺り（顔の点で場所だけ決める）の中で、まわりより暗い形を探して描く。
+        // 形は映像の陰影そのもの（記号ではない）なので、表情や向きでそのまま変わる。
+        // 顔全体のしきい値では拾えない、薄い目・小さな口もここで拾う
+        const zoneItems = [];
+        const zoneRects = [];
+        for (const z of FACE_ZONES) {
+            const zp = z.idx.map(i => [(lm[i].x * vw - x0) * k, (lm[i].y * vh - y0) * k]);
+            let zx0 = Infinity, zy0 = Infinity, zx1 = -Infinity, zy1 = -Infinity;
+            for (const [x, y] of zp) { zx0 = Math.min(zx0, x); zy0 = Math.min(zy0, y); zx1 = Math.max(zx1, x); zy1 = Math.max(zy1, y); }
+            const pad = fPx * 0.06;
+            const rx = Math.max(0, Math.floor(zx0 - pad)), ry = Math.max(0, Math.floor(zy0 - pad));
+            const rw = Math.min(FS, Math.ceil(zx1 + pad)) - rx, rh = Math.min(FS, Math.ceil(zy1 + pad)) - ry;
+            if (rw < 4 || rh < 4) continue;
+            zoneRects.push([rx, ry, rx + rw, ry + rh]);
+            let cx = 0, cy = 0;
+            for (const i of z.c) { cx += (lm[i].x * vw - x0) * k; cy += (lm[i].y * vh - y0) * k; }
+            cx /= z.c.length; cy /= z.c.length;
+            const rect = new cv.Rect(rx, ry, rw, rh);
+            const roi = M(gray.roi(rect));
+            const zm = M(new cv.Mat()), zs = M(new cv.Mat());
+            cv.meanStdDev(roi, zm, zs);
+            const zb = M(new cv.Mat());
+            cv.threshold(roi, zb, zm.data64F[0] - params.faceZoneK * zs.data64F[0], 255, cv.THRESH_BINARY_INV);
+            cv.morphologyEx(zb, zb, cv.MORPH_OPEN, getKernel(3));
+            const zc = M(new cv.MatVector()), zh = M(new cv.Mat());
+            cv.findContours(zb, zc, zh, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE);
+            let best = null, bestScore = 0;
+            for (let i = 0; i < zc.size(); i++) {
+                const c = M(zc.get(i));
+                const area = Math.abs(cv.contourArea(c));
+                if (area < fPx * fPx * 0.0015) continue;
+                const pts = contourPoints(c).map(([x, y]) => [x + rx, y + ry]);
+                let mx = 0, my = 0;
+                for (const q of pts) { mx += q[0]; my += q[1]; }
+                mx /= pts.length; my /= pts.length;
+                const d = Math.hypot(mx - cx, my - cy);
+                const score = area * Math.exp(-d / (fPx * 0.1)); // 大きく、目・口の中心に近い暗い形
+                if (score > bestScore) { bestScore = score; best = pts; }
+            }
+            if (!best) continue;
+            const line = centerLine(best, null, params.eyeLineRatio);
+            if (line) {
+                // ほぼ直線の 3 点（両端と中ほど）。目じり・口角の上がり下がりは中ほどの折れで出る
+                let a0 = line[0], a1 = line[Math.floor(line.length / 2)], a2 = line[line.length - 1];
+                // 線の太さに対して短すぎると点になるので、最低の長さまで両側に伸ばす
+                const L = Math.hypot(a2[0] - a0[0], a2[1] - a0[1]), need = lwPx * 2.4;
+                if (L > 0 && L < need) {
+                    const ex = (a2[0] - a0[0]) / L * (need - L) / 2, ey = (a2[1] - a0[1]) / L * (need - L) / 2;
+                    a0 = [a0[0] - ex, a0[1] - ey]; a2 = [a2[0] + ex, a2[1] + ey];
+                }
+                zoneItems.push({ zone: z.name, pts: [a0, a1, a2], closed: false });
+            } else {
+                const pts = simplifyClosed(best, eps);
+                if (pts.length >= 3) zoneItems.push({ zone: z.name, pts, closed: true });
+            }
+        }
+        // 目・鼻・口の辺りにかかる、ほかの線は描かない（二重にしない）
+        for (let i = items.length - 1; i >= 0; i--) {
+            let mx = 0, my = 0;
+            for (const q of items[i].pts) { mx += q[0]; my += q[1]; }
+            mx /= items[i].pts.length; my /= items[i].pts.length;
+            if (zoneRects.some(([a, b, c, d]) => mx > a && mx < c && my > b && my < d)) items.splice(i, 1);
+        }
+
         // 線の太さより小さい形は、描くと黒い点になるだけなので捨てる
         for (let i = items.length - 1; i >= 0; i--) {
             let x0b = Infinity, x1b = -Infinity, y0b = Infinity, y1b = -Infinity;
@@ -1013,7 +1079,9 @@ function faceFromImage(lm, vw, vh, ax) {
             if (ix >= 0 && iy >= 0 && ix < FS && iy < FS && ov[iy * FS + ix]) it.len *= 2.5;
         }
         items.sort((p, q) => q.len - p.len);
-        for (const it of items.slice(0, params.faceMax)) feats.push({ pts: it.pts.map(toVideo), closed: it.closed });
+        // 目・鼻・口は前のフレームの線となじませて、ちらつきを抑える
+        for (const it of steadyZones(zoneItems.map(z => ({ ...z, pts: z.pts.map(toVideo) })), base, ax)) feats.push(it);
+        for (const it of items.slice(0, Math.max(0, params.faceMax - zoneItems.length))) feats.push({ pts: it.pts.map(toVideo), closed: it.closed });
 
         // 頭の範囲（体の内側の線のうち、ここに入るものは使わない）
         const r = cv.boundingRect(head);
@@ -1027,6 +1095,44 @@ function faceFromImage(lm, vw, vh, ax) {
     return { center: base.center, faceH: base.faceH, feats, box: feats.length ? box : null };
 }
 
+// 目・鼻・口を探す「場所」（Face Landmarker の点で囲む範囲）と、その中心。描く形はここから取らない
+const FACE_ZONES = [
+    { name: 'eyeR', idx: [33, 133, 159, 145, 160, 144], c: [33, 133, 159, 145] },
+    { name: 'eyeL', idx: [362, 263, 386, 374, 387, 373], c: [362, 263, 386, 374] },
+    { name: 'nose', idx: [4, 98, 327, 2, 48, 278], c: [2, 98, 327] },
+    { name: 'mouth', idx: [61, 291, 0, 17, 37, 267, 84, 314], c: [13, 14] },
+];
+
+// 目・鼻・口の線を前のフレームの線となじませる（顔の位置・大きさに対する相対座標で混ぜるので、動いても遅れない）
+let faceMemory = [];
+function steadyZones(zones, base, ax) {
+    const now = performance.now();
+    const [cx, cy] = base.center, fh = base.faceH || 0.1;
+    const toRel = ([x, y]) => [(x - cx) * ax / fh, (y - cy) / fh];
+    const toAbs = ([u, v]) => [cx + u * fh / ax, cy + v * fh];
+    let mem = null, md = 0.5;
+    for (const m of faceMemory) {
+        const d = Math.hypot((m.cx - cx) * ax, m.cy - cy) / fh;
+        if (now - m.at < 600 && d < md) { md = d; mem = m; }
+    }
+    const a = params.faceSteady;
+    const out = [];
+    const store = {};
+    for (const z of zones) {
+        let rel = z.pts.map(toRel);
+        const prev = mem && mem.zones[z.zone];
+        if (prev && prev.closed === z.closed && prev.rel.length === rel.length) {
+            rel = rel.map((p, i) => [prev.rel[i][0] * a + p[0] * (1 - a), prev.rel[i][1] * a + p[1] * (1 - a)]);
+        }
+        store[z.zone] = { rel, closed: z.closed };
+        out.push({ pts: rel.map(toAbs), closed: z.closed });
+    }
+    if (mem) faceMemory.splice(faceMemory.indexOf(mem), 1);
+    faceMemory.push({ cx, cy, at: now, zones: store });
+    faceMemory = faceMemory.filter(m => now - m.at < 600).slice(-8);
+    return out;
+}
+
 // 閉じた形が顔の中にあって細長ければ、長い向きに沿った中心線（点列）を返す。そうでなければ null。
 // 長い向きに5つに区切り、それぞれで上下の縁のまん中を取るので、目じりの下がりや口角の上がりもそのまま出る
 function centerLine(raw, ovalData, ratio) {
@@ -1035,7 +1141,7 @@ function centerLine(raw, ovalData, ratio) {
     for (const [x, y] of raw) { mx += x; my += y; }
     mx /= raw.length; my /= raw.length;
     const ix = Math.round(mx), iy = Math.round(my);
-    if (ix < 0 || iy < 0 || ix >= FS || iy >= FS || !ovalData[iy * FS + ix]) return null;
+    if (ovalData && (ix < 0 || iy < 0 || ix >= FS || iy >= FS || !ovalData[iy * FS + ix])) return null;
     let sxx = 0, syy = 0, sxy = 0;
     for (const [x, y] of raw) { const dx = x - mx, dy = y - my; sxx += dx * dx; syy += dy * dy; sxy += dx * dy; }
     const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
@@ -2188,6 +2294,8 @@ function buildGUI() {
     fInner.add(params, 'showEdges').name('内側のエッジ（服の境目など）');
     fInner.add(params, 'innerMax', 0, 150, 1).name('線の本数（上限）');
     fInner.add(params, 'faceFeatures').name('目・眉・鼻・口').onChange(onModelChange);
+    fInner.add(params, 'faceZoneK', 0, 2, 0.05).name('目・鼻・口の暗さのしきい値');
+    fInner.add(params, 'faceSteady', 0, 0.9, 0.05).name('目・鼻・口のちらつき抑え');
     fInner.add(params, 'eyeLineRatio', 0, 5, 0.1).name('細長い形を線にする比（0で囲む）');
     fInner.add(params, 'faceLocal', 1, 25, 0.5).name('顔の細かな陰影（小さいほど多い）');
     fInner.add(params, 'faceShadow', 0, 2.5, 0.05).name('頭の陰影のしきい値');
