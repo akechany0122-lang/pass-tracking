@@ -111,6 +111,34 @@ function saveParams() {
 
 const params = loadParams();
 
+// プロジェクターの向き（描画のときだけ使う。カメラの座標・検出結果は書き換えない）
+//   projector：ON でパスだけ左右反転（今の鏡表示を打ち消す。カメラが来場者の後ろから壁を撮る展示用）
+//   flipY：ON でパスだけ上下反転（プロジェクターを天吊り・逆さに置いたとき用）
+//   P キー／V キー、または URL の ?projector=1&flipY=0 で切り替え。localStorage に保存し、読み込み直しても残る
+const VIEW_KEY = 'substantially.view';
+const view = { projector: false, flipY: false };
+try {
+    const saved = JSON.parse(localStorage.getItem(VIEW_KEY) || '{}');
+    if (typeof saved.projector === 'boolean') view.projector = saved.projector;
+    if (typeof saved.flipY === 'boolean') view.flipY = saved.flipY;
+} catch (e) { }
+try {
+    const q = new URLSearchParams(location.search);
+    const flag = (v) => /^(1|true|on|yes)$/i.test(v);
+    if (q.has('projector')) view.projector = flag(q.get('projector'));
+    if (q.has('flipY')) view.flipY = flag(q.get('flipY'));
+} catch (e) { }
+function saveView() {
+    try { localStorage.setItem(VIEW_KEY, JSON.stringify(view)); } catch (e) { }
+}
+saveView();
+// パスの x を左右反転して描くか（鏡表示と、それを打ち消すプロジェクターモードの組み合わせ）
+function drawMirrorX() { return params.mirror !== view.projector; }
+// 正規化座標 [0..1] の点を、描画用の向きに変える（新しい配列を返す。元の座標は変えない）
+function viewPoint(p) {
+    return [drawMirrorX() ? 1 - p[0] : p[0], view.flipY ? 1 - p[1] : p[1]];
+}
+
 // ----------------------------------------------------------------------------
 // State
 // ----------------------------------------------------------------------------
@@ -2355,7 +2383,6 @@ function render() {
         const sc = (params.fit === 'cover' ? Math.max(cw / vw, ch / vh) : Math.min(cw / vw, ch / vh)) * params.zoom;
         state.renderScale = sc / dpr;
         const ox = (cw - vw * sc) / 2, oy = (ch - vh * sc) / 2;
-        const mirror = params.mirror;
 
         ctx.strokeStyle = INK;
         ctx.lineJoin = 'miter';           // 鋭角は黒いトゲ（針）になる
@@ -2368,7 +2395,7 @@ function render() {
             ctx.lineWidth = Math.max(1, Math.min(lineWidthN() * vh * sc,
                 ch * params.maxLinePct / 100));
             // 画面の座標にしてから、針の長さを抑える
-            const pts = capSpikes(f.path.map(p => [((mirror ? 1 - p[0] : p[0]) * vw) * sc + ox, p[1] * vh * sc + oy]), ctx.lineWidth);
+            const pts = capSpikes(f.path.map(p => { const q = viewPoint(p); return [q[0] * vw * sc + ox, q[1] * vh * sc + oy]; }), ctx.lineWidth);
             ctx.beginPath();
             for (let j = 0; j < pts.length; j++) {
                 if (j === 0) ctx.moveTo(pts[j][0], pts[j][1]); else ctx.lineTo(pts[j][0], pts[j][1]);
@@ -2459,7 +2486,7 @@ function exportSVG() {
     const maxW = (canvas.height * params.maxLinePct / 100) / (state.renderScale * (window.devicePixelRatio || 1));
     const sw = Math.min(lineWidthN() * vh, maxW);
     const paths = figures.map((fig, i) => {
-        const P = capSpikes(fig.path.map(([x, y]) => [(params.mirror ? 1 - x : x) * vw, y * vh]), sw);
+        const P = capSpikes(fig.path.map(p => { const q = viewPoint(p); return [q[0] * vw, q[1] * vh]; }), sw);
         return `    <path id="person_${i + 1}" stroke-width="${f(sw)}" d="M ${P.map(pt).join(' L ')} Z"/>`;
     }).join('\n');
     const svg = `<?xml version="1.0" encoding="UTF-8"?>
@@ -2593,7 +2620,9 @@ document.addEventListener('keydown', (e) => {
         case 's': exportSVG(); break;
         case 'f': toggleFullscreen(); break;
         case 'e': setExhibit(!exhibit.on); break;
-        case 'v': toggleRecording(); break;
+        case 'c': toggleRecording(); break;
+        case 'p': setView('projector', !view.projector); break;
+        case 'v': setView('flipY', !view.flipY); break;
         case 'r': params.refShow = !params.refShow; saveParams(); refreshGUI(); break;
         case 'escape': closeMenu(); if (gui) gui.hide(); break;
         default: return;
@@ -2610,6 +2639,14 @@ document.addEventListener('keydown', (e) => {
 //     読み込み直すと API の全画面は解けるので、ウィンドウ自体が全画面（⌃⌘F／キオスク）のときだけ行う
 //   E キーで入る／出る。URL の末尾に ?exhibit を付けて開くと、最初から展示モードで始まる
 // ----------------------------------------------------------------------------
+
+// 切り替えたときだけ隅に小さく出して、2秒で消す（展示中は何も残らない）
+function setView(key, on) {
+    view[key] = on;
+    saveView();
+    showBadge((key === 'projector' ? 'PROJECTOR: ' : 'FLIP Y: ') + (on ? 'ON' : 'OFF'), 2000);
+    refreshGUI();
+}
 
 const EXHIBIT_KEY = 'substantially.exhibit';
 const exhibit = { on: false, errors: 0, lastProcessed: 0, lastVT: -1, lastVTAt: 0, busy: false, lastTry: 0, emptySince: 0, loadedAt: performance.now() };
@@ -2954,7 +2991,9 @@ function buildGUI() {
     fLook.add(params, 'strokeTip', 0, 40, 1).name('線の端のとがり（°）');
     fLook.add(params, 'tipKeep', 0, 90, 5).name('輪郭のとがりを残す角度（°）');
     fLook.add(params, 'mergeAngle', 0, 30, 0.5).name('直線にまとめる折れ（°）');
-    fLook.add(params, 'mirror').name('左右反転');
+    fLook.add(params, 'mirror').name('左右反転（鏡）');
+    fLook.add(view, 'projector').name('プロジェクターモード（P）').onChange(v => setView('projector', v));
+    fLook.add(view, 'flipY').name('上下反転（V）').onChange(v => setView('flipY', v));
     fLook.add(params, 'fit', { '映像を全部表示（切らない）': 'contain', '画面いっぱい（上下が切れる）': 'cover' }).name('表示');
     fLook.add(params, 'zoom', 0.5, 2, 0.01).name('拡大');
 

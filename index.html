@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=33">
+    <link rel="stylesheet" href="style.css?v=34">
     <!-- 詳細設定（MediaPipe tasks-vision は main.js から読み込み） -->
     <script src="https://cdn.jsdelivr.net/npm/lil-gui@0.19.2/dist/lil-gui.umd.min.js"></script>
 </head>
@@ -71,7 +71,7 @@
             <button id="svgBtn" type="button" title="SVG 書き出し（S）">SVG</button>
             <button id="fullBtn" type="button" title="フルスクリーン（F）">FULL</button>
             <button id="stopBtn" type="button" title="カメラを止める">STOP</button>
-            <button id="recBtn" type="button" title="録画（V）" class="wide">REC</button>
+            <button id="recBtn" type="button" title="録画（C）" class="wide">REC</button>
             <button id="exhibitBtn" type="button" title="展示モード（E）" class="wide">EXHIBIT</button>
         </div>
 
@@ -79,12 +79,12 @@
             <button id="tuneBtn" type="button" class="more">詳細設定</button>
             <button id="uiBtn" type="button" class="more">UIを隠す（H）</button>
         </div>
-        <p class="keys">Space 静止 ／ S SVG ／ F 全画面 ／ V 録画 ／ H UI の表示・非表示 ／ E 展示モード（E で解除）</p>
+        <p class="keys">Space 静止 ／ S SVG ／ F 全画面 ／ C 録画 ／ P プロジェクター ／ V 上下反転 ／ H UI の表示・非表示 ／ E 展示モード（E で解除）</p>
     </div>
 
     <div id="statusBadge" class="status-badge hidden"></div>
 
-    <script src="main.js?v=33"></script>
+    <script src="main.js?v=34"></script>
     <!-- OpenCV.js 4.10（旧 4.2 ビルドは MediaPipe と同じページで読むと固まるため変更） -->
     <script async src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"
         type="text/javascript"></script>
