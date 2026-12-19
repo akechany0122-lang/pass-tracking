@@ -86,6 +86,13 @@ const DEFAULTS = {
     tipKeep: 35,           // 輪郭のこの角度（°）より鋭くとがった所（指先・髪の毛先・靴の先・襟）は、直線化しても残す
     mergeAngle: 6,         // これより小さい折れは1本の直線にまとめる（°）
     mirror: true,
+    // ⑦ パネル（会場に置いた、黒い線で描かれた板）
+    panels: true,          // パネルの線も描く（人が前を通ると、パネルは人の後ろに隠れて重なって見える）
+    panelMinPct: 10,       // これより小さい線のかたまりはパネルとみなさない（映像の高さに対する %）
+    panelDark: 0.62,       // まわりの明るさの何倍より暗ければパネルの線とみなすか（小さいほど、はっきり黒い線だけ）
+    panelLook: 0.85,       // 人の候補のうち、この割合以上が「白い板か細い黒線」ならパネルの絵とみなし、人として描かない
+    panelThin: 0.12,       // 線の太さがかたまりの大きさのこの割合より太いもの（塗りつぶした面）は描かない
+    panelEpsPct: 0.7,      // パネルの線を直線にまとめる強さ（映像の高さに対する %）
     zoom: 1.0,
     fit: 'contain',        // 'contain' = カメラの映像を切らずに全部表示（背景が白なので余白は見えない）、'cover' = 画面いっぱいに広げる（上下や左右が切れる）
     // ⑥ 参考画像の重ね表示
@@ -1929,6 +1936,320 @@ function trackToFigure(track, w, h, faces) {
 // Frame processing
 // ----------------------------------------------------------------------------
 
+// ----------------------------------------------------------------------------
+// パネル（会場に置いた、黒い線で描かれたパスのような板）
+//   ・映像の中の「まわりより暗い、細い線のかたまり」で、しばらく動かないものをパネルとみなす
+//   ・人が前を通っている所（人のマスクの少し外側まで）は見えないので、前に見えていた形を覚えたまま使う
+//     → 人が前を通っても、パネルは消えずに人の後ろに重なって見える
+//   ・形が変わったときだけ線を作り直す（止まっているパネルの線は1画素も動かない）
+//   ・線は人と同じ太さ・同じ描き方。細い線は中心線（骨格）をたどって1本の線にする
+// ----------------------------------------------------------------------------
+
+const panel = { ev: null, mask: null, built: null, lines: [], tick: 0, lastBuild: 0 };
+let panelBgMat = null;
+
+function resetPanels() {
+    panel.ev = null; panel.mask = null; panel.built = null; panel.lines = []; panel.tick = 0;
+    if (panelBgMat) { panelBgMat.delete(); panelBgMat = null; }
+}
+
+// Zhang-Suen の細線化（0/1 の画像をその場で1画素幅にする。縁の1画素は 0 にしておく）
+function thinImage(img, W, H) {
+    const del = [];
+    let changed = true;
+    while (changed) {
+        changed = false;
+        for (let pass = 0; pass < 2; pass++) {
+            del.length = 0;
+            for (let y = 1; y < H - 1; y++) {
+                for (let x = 1, i = y * W + 1; x < W - 1; x++, i++) {
+                    if (!img[i]) continue;
+                    const p2 = img[i - W], p3 = img[i - W + 1], p4 = img[i + 1], p5 = img[i + W + 1];
+                    const p6 = img[i + W], p7 = img[i + W - 1], p8 = img[i - 1], p9 = img[i - W - 1];
+                    const B = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+                    if (B < 2 || B > 6) continue;
+                    const A = (!p2 && p3) + (!p3 && p4) + (!p4 && p5) + (!p5 && p6) + (!p6 && p7) + (!p7 && p8) + (!p8 && p9) + (!p9 && p2);
+                    if (A !== 1) continue;
+                    if (pass === 0 ? (p2 && p4 && p6) || (p4 && p6 && p8) : (p2 && p4 && p8) || (p2 && p6 && p8)) continue;
+                    del.push(i);
+                }
+            }
+            for (const i of del) img[i] = 0;
+            if (del.length) changed = true;
+        }
+    }
+}
+
+// 1画素幅の骨格を、端点・分かれ目から分かれ目までの折れ線に分ける
+const NB8 = [[0, -1], [1, 0], [0, 1], [-1, 0], [1, -1], [1, 1], [-1, 1], [-1, -1]]; // 縦横を先に
+function traceSkeleton(img, W, H) {
+    const node = new Uint8Array(W * H), seen = new Uint8Array(W * H);
+    const ring = [[0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]];
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+        const i = y * W + x;
+        if (!img[i]) continue;
+        let t = 0, n = 0;
+        for (let k = 0; k < 8; k++) {
+            const a = img[i + ring[k][1] * W + ring[k][0]], b = img[i + ring[(k + 1) % 8][1] * W + ring[(k + 1) % 8][0]];
+            if (!a && b) t++;
+            if (a) n++;
+        }
+        if (n <= 1 || t !== 2) node[i] = 1; // 端点・分かれ目
+    }
+    const edges = [];
+    const walk = (sx, sy, x, y) => {
+        const pts = [[sx, sy], [x, y]];
+        let px = sx, py = sy;
+        while (!node[y * W + x]) {
+            seen[y * W + x] = 1;
+            let nx = -1, ny = -1, end = false;
+            for (const [dx, dy] of NB8) {
+                const qx = x + dx, qy = y + dy, j = qy * W + qx;
+                if ((qx === px && qy === py) || !img[j]) continue;
+                if (node[j]) { if (pts.length > 2 || qx !== sx || qy !== sy) { nx = qx; ny = qy; end = true; break; } continue; }
+                if (!seen[j] && nx < 0) { nx = qx; ny = qy; }
+            }
+            if (nx < 0) break;
+            px = x; py = y; x = nx; y = ny;
+            pts.push([x, y]);
+            if (end) break;
+        }
+        return pts;
+    };
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+        const i = y * W + x;
+        if (!img[i] || !node[i]) continue;
+        for (const [dx, dy] of NB8) {
+            const j = (y + dy) * W + x + dx;
+            if (!img[j] || node[j] || seen[j]) continue;
+            const pts = walk(x, y, x + dx, y + dy);
+            const last = pts[pts.length - 1];
+            edges.push({ pts, a: i, b: last[1] * W + last[0] });
+        }
+    }
+    // 分かれ目のない輪（円など）
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+        const i = y * W + x;
+        if (!img[i] || node[i] || seen[i]) continue;
+        node[i] = 1;
+        for (const [dx, dy] of NB8) {
+            const j = (y + dy) * W + x + dx;
+            if (img[j] && !node[j] && !seen[j]) { const pts = walk(x, y, x + dx, y + dy); edges.push({ pts, a: i, b: i }); break; }
+        }
+    }
+    return { edges, node, img };
+}
+
+// 分かれ目でいちばんまっすぐ続く線どうしをつなぎ、少ない本数の長い線にする（つなぎ目の欠けをなくす）
+function chainEdges(edges) {
+    const at = new Map();
+    edges.forEach((e, k) => { for (const v of [e.a, e.b]) { if (!at.has(v)) at.set(v, []); at.get(v).push(k); } });
+    const used = new Uint8Array(edges.length);
+    const dirAt = (pts, fromStart) => {
+        const n = pts.length, m = Math.min(n - 1, 6);
+        const p = fromStart ? pts[0] : pts[n - 1], q = fromStart ? pts[m] : pts[n - 1 - m];
+        const l = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1;
+        return [(q[0] - p[0]) / l, (q[1] - p[1]) / l]; // 分かれ目から外へ向かう向き
+    };
+    const out = [];
+    for (let k = 0; k < edges.length; k++) {
+        if (used[k]) continue;
+        used[k] = 1;
+        let line = edges[k].pts.slice();
+        let head = edges[k].a, tail = edges[k].b;
+        for (const side of [1, 0]) { // 1 = 終わり側へのばす, 0 = 始まり側へのばす
+            for (; ;) {
+                const v = side ? tail : head;
+                if (v === (side ? head : tail)) break; // 輪
+                const cand = (at.get(v) || []).filter(c => !used[c]);
+                if (!cand.length) break;
+                const d0 = dirAt(line, !side);
+                let best = -1, bd = -0.5; // 120° より急に曲がる所ではつながない
+                let bestRev = false;
+                for (const c of cand) {
+                    const e = edges[c];
+                    const rev = e.a !== v;
+                    const d1 = dirAt(e.pts, !rev);
+                    const dot = -(d0[0] * d1[0] + d0[1] * d1[1]);
+                    if (dot > bd) { bd = dot; best = c; bestRev = rev; }
+                }
+                if (best < 0) break;
+                used[best] = 1;
+                const e = edges[best];
+                const p = bestRev ? e.pts.slice().reverse() : e.pts;
+                const nv = bestRev ? e.a : e.b;
+                if (side) { line = line.concat(p.slice(1)); tail = nv; }
+                else { line = p.slice().reverse().slice(0, -1).concat(line); head = nv; }
+            }
+        }
+        out.push({ pts: line, closed: head === tail && line.length > 8 });
+    }
+    return out;
+}
+
+function buildPanelLines(w, h) {
+    const lines = [];
+    const m = new cv.Mat(h, w, cv.CV_8UC1);
+    m.data.set(panel.mask);
+    const labels = new cv.Mat(), statsM = new cv.Mat(), cents = new cv.Mat();
+    const n = cv.connectedComponentsWithStats(m, labels, statsM, cents, 8, cv.CV_32S);
+    const L = labels.data32S, S = statsM.data32S;
+    const minSize = params.panelMinPct / 100 * h;
+    for (let k = 1; k < n; k++) {
+        const bx = S[k * 5], by = S[k * 5 + 1], bw = S[k * 5 + 2], bh = S[k * 5 + 3], area = S[k * 5 + 4];
+        if (Math.max(bw, bh) < minSize) continue;
+        // 小さな作業用の画像に切り出す（縁に 1 画素の余白）
+        const W = bw + 2, H = bh + 2;
+        const img = new Uint8Array(W * H);
+        let border = 0;
+        for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+            if (L[(by + y) * w + bx + x] === k) img[(y + 1) * W + x + 1] = 1;
+        }
+        for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+            const i = y * W + x;
+            if (img[i] && (!img[i - 1] || !img[i + 1] || !img[i - W] || !img[i + W])) border++;
+        }
+        const thick = 2 * area / Math.max(1, border);
+        // 細い線のかたまりだけ（黒く塗りつぶした大きな面＝家具・暗い服・影などは描かない）
+        if (thick > Math.max(3, Math.max(bw, bh) * params.panelThin) || area > bw * bh * 0.4) continue;
+        thinImage(img, W, H);
+        const { edges, node } = traceSkeleton(img, W, H);
+        // 短いひげ（線の太さ程度の枝）を消す
+        const deg = new Map();
+        for (const e of edges) for (const v of [e.a, e.b]) deg.set(v, (deg.get(v) || 0) + 1);
+        const spur = Math.max(3, thick * 1.5);
+        const keep = edges.filter(e => {
+            const free = deg.get(e.a) === 1 || deg.get(e.b) === 1;
+            return !(free && e.pts.length < spur && edges.length > 1);
+        });
+        const eps = Math.max(1, params.panelEpsPct / 100 * h);
+        for (const c of chainEdges(keep)) {
+            let pts = c.pts.map(([x, y]) => [x - 1 + bx + 0.5, y - 1 + by + 0.5]);
+            if (pts.length < 2) continue;
+            pts = simplifyOpen(pts, eps);
+            let len = 0;
+            for (let j = 1; j < pts.length; j++) len += Math.hypot(pts[j][0] - pts[j - 1][0], pts[j][1] - pts[j - 1][1]);
+            if (len < Math.max(spur * 2, h * 0.015)) continue;
+            lines.push({ pts: pts.map(([x, y]) => [x / w, y / h]), closed: c.closed });
+        }
+    }
+    m.delete(); labels.delete(); statsM.delete(); cents.delete();
+    return lines;
+}
+
+// 毎フレーム：暗い線の画素（panel.dark）と、「白い板か細い黒線」に見える画素（panel.look）を求める
+//   暗い線：まわりの「いちばん明るい所」（板・壁の白）より panelDark 倍以上暗い画素。暗い服の人が近くに来ても基準が暗くならない
+function panelPrep(w, h) {
+    if (!params.panels) { panel.dark = null; panel.look = null; return; }
+    const N = w * h;
+    if (!edgesReady) {
+        const rgba = cv.matFromImageData(procCtx.getImageData(0, 0, w, h));
+        cv.cvtColor(rgba, grayMat, cv.COLOR_RGBA2GRAY);
+        rgba.delete();
+    }
+    if (!panelBgMat || panelBgMat.cols !== w || panelBgMat.rows !== h) { if (panelBgMat) panelBgMat.delete(); panelBgMat = new cv.Mat(h, w, cv.CV_8UC1); }
+    const k = oddSize(w * 0.03);
+    cv.dilate(grayMat, panelBgMat, cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(k, k)));
+    cv.blur(panelBgMat, panelBgMat, new cv.Size(k, k));
+    const G = grayMat.data, Bg = panelBgMat.data, ratio = params.panelDark;
+    if (!panel.dark || panel.dark.length !== N) { panel.dark = new Uint8Array(N); panel.look = new Uint8Array(N); }
+    const D = panel.dark;
+    for (let i = 0; i < N; i++) D[i] = G[i] < Bg[i] * ratio && G[i] < 150 ? 1 : 0;
+    // 細い黒線 = 暗い所から、太い暗い面（暗い服・髪など。オープニングで残る所）を除いた所
+    const dm = new cv.Mat(h, w, cv.CV_8UC1);
+    dm.data.set(D);
+    cv.morphologyEx(dm, dm, cv.MORPH_OPEN, getKernel(oddSize(w * 0.015)));
+    const wide = dm.data, L = panel.look;
+    for (let i = 0; i < N; i++) L[i] = (D[i] && !wide[i]) ? 2 : (G[i] >= Bg[i] * 0.88 ? 1 : 0);
+    dm.delete();
+}
+
+// 人の候補が、パネルに描かれた人の絵か（ほとんどが「白い板」と「細い黒線」で、細い黒線が 1 割以上）
+//   パネルの絵を骨格・切り抜きのモデルが人と見まちがえることがあるので、人として描かない
+function looksLikePanel(mask) {
+    const L = panel.look;
+    if (!L || !mask || mask.length !== L.length) return false;
+    let n = 0, white = 0, line = 0;
+    for (let i = 0; i < mask.length; i++) {
+        if (mask[i] < 0.5) continue;
+        n++;
+        if (L[i] === 1) white++; else if (L[i] === 2) line++;
+    }
+    return n > 80 && (white + line) / n > params.panelLook && line / n > 0.1;
+}
+
+// 作り直した線のうち、前の線とほとんど同じもの（全部の点が tol 以内）は前の線をそのまま使う（止まっている線を動かさない）
+function keepSteady(old, lines, tol) {
+    const dist = (p, l) => {
+        let best = Infinity;
+        for (let j = 1; j < l.length; j++) {
+            const a = l[j - 1], b = l[j], dx = b[0] - a[0], dy = b[1] - a[1];
+            const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+            best = Math.min(best, Math.hypot(a[0] + dx * t - p[0], a[1] + dy * t - p[1]));
+        }
+        return best;
+    };
+    const used = new Set();
+    return lines.map(l => {
+        for (let k = 0; k < old.length; k++) {
+            if (used.has(k) || old[k].closed !== l.closed) continue;
+            const o = old[k].pts;
+            if (l.pts.every(p => dist(p, o) < tol) && o.every(p => dist(p, l.pts) < tol)) { used.add(k); return old[k]; }
+        }
+        return l;
+    });
+}
+
+function updatePanels(w, h, posePeople = []) {
+    if (!params.panels) { if (panel.lines.length || panel.ev) resetPanels(); return; }
+    const N = w * h;
+    if (!panel.ev || panel.ev.length !== N) {
+        resetPanels();
+        panel.ev = new Float32Array(N); panel.mask = new Uint8Array(N); panel.built = new Uint8Array(N);
+    }
+    if (panel.tick++ % 3) return; // 形の更新の 3 回に 1 回で十分（パネルは動かない）
+
+    if (!panel.dark || panel.dark.length !== N) return;
+    const D = panel.dark;
+
+    // 人が前にいる所（人のマスクを少し広げた所）は見えないので、前の値のまま
+    const occ = new Uint8Array(N);
+    // 画面に描いた人と、骨格が取れた人（パネルの絵には骨格が出ない）が、パネルを隠す
+    const front = tracks.filter(t => t.drawn && t.mask.length === N).map(t => t.mask)
+        .concat(posePeople.filter(p => p.mask && p.mask.length === N).map(p => p.mask));
+    for (const m of front) {
+        for (let i = 0; i < N; i++) if (m[i] > 0.25) occ[i] = 1;
+    }
+    const r = Math.max(2, Math.round(w * 0.025));
+    if (front.length) {
+        const om = new cv.Mat(h, w, cv.CV_8UC1);
+        om.data.set(occ);
+        cv.dilate(om, om, getKernel(oddSize(r * 2)));
+        occ.set(om.data);
+        om.delete();
+    }
+
+    // 現れるのはゆっくり（約 3 秒暗いままの所だけ）、消えるのは少し早く
+    const rateOn = 0.05, rateOff = 0.12;
+    const ev = panel.ev, mask = panel.mask;
+    for (let i = 0; i < N; i++) {
+        if (occ[i]) continue;
+        const d = D[i];
+        ev[i] += (d - ev[i]) * (d > ev[i] ? rateOn : rateOff);
+        // しばらく暗いままの所だけ（人の影・通りすぎた物は出さない）。境目のちらつきはヒステリシスで抑える
+        if (ev[i] > 0.6) mask[i] = 1; else if (ev[i] < 0.4) mask[i] = 0;
+    }
+
+    // 形が変わったときだけ線を作り直す
+    let diff = 0, on = 0;
+    for (let i = 0; i < N; i++) { if (mask[i] !== panel.built[i]) diff++; on += mask[i]; }
+    if (diff > Math.max(12, on * 0.01)) {
+        panel.built.set(mask);
+        panel.lines = keepSteady(panel.lines, buildPanelLines(w, h), 1.5 / h);
+        panel.lastBuild = performance.now();
+    }
+}
+
 function processFrame() {
     const vw = video.videoWidth, vh = video.videoHeight;
     if (!vw || !vh) return;
@@ -1940,6 +2261,7 @@ function processFrame() {
         allocMats(w, h);
         tracks = [];
         poseCache = null;
+        resetPanels();
     }
     state.vw = vw; state.vh = vh;
     frameNo++;
@@ -2040,10 +2362,17 @@ function processFrame() {
         edgesReady = true;
     }
 
+    // パネルの絵を人と見まちがえたものは、人として扱わない
+    panelPrep(w, h);
+    if (panel.look) {
+        for (let k = people.length - 1; k >= 0; k--) if (looksLikePanel(people[k].mask)) people.splice(k, 1);
+    }
+
     let frameMasks;
     if (params.segMode === 'merged') frameMasks = fg ? [{ anchor: null, mask: fg }] : [];
     else if (params.segMode === 'person') frameMasks = people;
     else frameMasks = composeHybrid(fg, people, w, h);
+    if (panel.look) frameMasks = frameMasks.filter(fm => !looksLikePanel(fm.mask));
 
     // ② 時間方向の平滑化 → ③〜⑤ 輪郭化
     updateTracks(frameMasks);
@@ -2051,9 +2380,11 @@ function processFrame() {
     const pool = faces.slice();
     for (const t of tracks) {
         const f = trackToFigure(t, w, h, pool);
+        t.drawn = !!f; // 画面に描いた人だけがパネルを隠す（パネルの絵を人と見まちがえた、描かない塊は隠さない）
         if (f) next.push(f);
     }
     figures = next;
+    updatePanels(w, h, people);
     stats.paths = figures.length;
     stats.parts = figures.reduce((n, f) => n + f.parts, 0);
 }
@@ -2369,6 +2700,7 @@ function measureInk() {
     stats.ink = Math.round(ink / (d.length / 4) * 1000) / 10;
 }
 
+let panelCanvas = null, panelCtx = null;
 function render() {
     const cw = canvas.width, ch = canvas.height;
     const dpr = window.devicePixelRatio || 1;
@@ -2378,29 +2710,58 @@ function render() {
     ctx.fillRect(0, 0, cw, ch);
 
     const vw = state.vw, vh = state.vh;
-    if (figures.length && vw) {
+    if ((figures.length || panel.lines.length) && vw) {
         // contain：カメラの映像を切らずに全部入れる（全身が画面から切れない）。cover：画面いっぱい（上下か左右が切れる）
         const sc = (params.fit === 'cover' ? Math.max(cw / vw, ch / vh) : Math.min(cw / vw, ch / vh)) * params.zoom;
         state.renderScale = sc / dpr;
         const ox = (cw - vw * sc) / 2, oy = (ch - vh * sc) / 2;
-
-        ctx.strokeStyle = INK;
-        ctx.lineJoin = 'miter';           // 鋭角は黒いトゲ（針）になる
-        // 針の長さが「線の太さ × spikeMax」を超える角は、針を出さずに平らに切る（長い針・場違いな棘を出さない）
-        ctx.miterLimit = Math.min(miterLimitFor(params.spikeAngle), Math.max(1, params.spikeMax * 2));
-        ctx.lineCap = 'butt';
-        // 1人＝1本の線。beginPath から stroke まで、途中で途切れない
-        for (const f of figures) {
-            // 線の太さは全員・どの距離でも同じ（全身が映る距離での太さ）。前後の位置で変えない
-            ctx.lineWidth = Math.max(1, Math.min(lineWidthN() * vh * sc,
-                ch * params.maxLinePct / 100));
-            // 画面の座標にしてから、針の長さを抑える
-            const pts = capSpikes(f.path.map(p => { const q = viewPoint(p); return [q[0] * vw * sc + ox, q[1] * vh * sc + oy]; }), ctx.lineWidth);
-            ctx.beginPath();
+        // 線の太さは全員・どの距離でも同じ（全身が映る距離での太さ）。前後の位置で変えない。パネルも同じ太さ
+        const lw = Math.max(1, Math.min(lineWidthN() * vh * sc, ch * params.maxLinePct / 100));
+        const toScreen = (p) => { const q = viewPoint(p); return [q[0] * vw * sc + ox, q[1] * vh * sc + oy]; };
+        // 画面の座標にしてから、針の長さを抑える
+        const people = figures.map(f => capSpikes(f.path.map(toScreen), lw));
+        const style = (c) => {
+            c.strokeStyle = INK;
+            c.lineWidth = lw;
+            c.lineJoin = 'miter';           // 鋭角は黒いトゲ（針）になる
+            // 針の長さが「線の太さ × spikeMax」を超える角は、針を出さずに平らに切る（長い針・場違いな棘を出さない）
+            c.miterLimit = Math.min(miterLimitFor(params.spikeAngle), Math.max(1, params.spikeMax * 2));
+            c.lineCap = 'butt';
+        };
+        const trace = (c, pts, closed) => {
+            c.beginPath();
             for (let j = 0; j < pts.length; j++) {
-                if (j === 0) ctx.moveTo(pts[j][0], pts[j][1]); else ctx.lineTo(pts[j][0], pts[j][1]);
+                if (j === 0) c.moveTo(pts[j][0], pts[j][1]); else c.lineTo(pts[j][0], pts[j][1]);
             }
-            ctx.closePath();
+            if (closed) c.closePath();
+        };
+
+        // パネルは別の画用紙に描き、人の形の所をくり抜いてから重ねる（人が前に立つと、後ろのパネルが隠れる）
+        if (panel.lines.length) {
+            if (!panelCanvas) { panelCanvas = document.createElement('canvas'); panelCtx = panelCanvas.getContext('2d'); }
+            if (panelCanvas.width !== cw || panelCanvas.height !== ch) { panelCanvas.width = cw; panelCanvas.height = ch; }
+            const pc = panelCtx;
+            pc.setTransform(1, 0, 0, 1, 0, 0);
+            pc.globalCompositeOperation = 'source-over';
+            pc.clearRect(0, 0, cw, ch);
+            style(pc);
+            for (const l of panel.lines) {
+                trace(pc, capSpikes(l.pts.map(toScreen), lw), l.closed);
+                pc.stroke();
+            }
+            if (people.length) {
+                pc.globalCompositeOperation = 'destination-out';
+                pc.fillStyle = '#000';
+                for (const pts of people) { trace(pc, pts, true); pc.fill('nonzero'); }
+                pc.globalCompositeOperation = 'source-over';
+            }
+            ctx.drawImage(panelCanvas, 0, 0);
+        }
+
+        // 1人＝1本の線。beginPath から stroke まで、途中で途切れない
+        style(ctx);
+        for (const pts of people) {
+            trace(ctx, pts, true);
             ctx.stroke();
         }
     }
@@ -2475,7 +2836,7 @@ function timestamp() {
 
 // 表示中のパスを SVG で保存（Illustrator で開ける。1人＝1本の閉じたパス）
 function exportSVG() {
-    if (!figures.length || !state.vw) {
+    if ((!figures.length && !panel.lines.length) || !state.vw) {
         showBadge('保存できるパスがありません', 2000);
         return;
     }
@@ -2485,14 +2846,27 @@ function exportSVG() {
     // 画面で見えている太さを映像の座標に換算
     const maxW = (canvas.height * params.maxLinePct / 100) / (state.renderScale * (window.devicePixelRatio || 1));
     const sw = Math.min(lineWidthN() * vh, maxW);
-    const paths = figures.map((fig, i) => {
-        const P = capSpikes(fig.path.map(p => { const q = viewPoint(p); return [q[0] * vw, q[1] * vh]; }), sw);
-        return `    <path id="person_${i + 1}" stroke-width="${f(sw)}" d="M ${P.map(pt).join(' L ')} Z"/>`;
+    const toV = (p) => { const q = viewPoint(p); return [q[0] * vw, q[1] * vh]; };
+    const people = figures.map(fig => capSpikes(fig.path.map(toV), sw));
+    const paths = people.map((P, i) =>
+        `    <path id="person_${i + 1}" stroke-width="${f(sw)}" d="M ${P.map(pt).join(' L ')} Z"/>`).join('\n');
+    // パネルは人の後ろ（人の形でくり抜くマスクをかける）
+    const panelPaths = panel.lines.map((l, i) => {
+        const P = capSpikes(l.pts.map(toV), sw);
+        return `      <path id="panel_${i + 1}" stroke-width="${f(sw)}" d="M ${P.map(pt).join(' L ')}${l.closed ? ' Z' : ''}"/>`;
     }).join('\n');
+    const panelSvg = panel.lines.length ? `  <mask id="behind" maskUnits="userSpaceOnUse" x="0" y="0" width="${vw}" height="${vh}">
+    <rect x="0" y="0" width="${vw}" height="${vh}" fill="#fff" stroke="none"/>
+${people.map(P => `    <path fill="#000" d="M ${P.map(pt).join(' L ')} Z"/>`).join('\n')}
+  </mask>
+  <g id="panels" mask="url(#behind)">
+${panelPaths}
+  </g>
+` : '';
     const svg = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}">
   <g id="SUBSTANTIALLY" fill="none" stroke="${INK}" stroke-linejoin="miter" stroke-miterlimit="${f(Math.min(miterLimitFor(params.spikeAngle), Math.max(1, params.spikeMax * 2)))}" stroke-linecap="butt">
-${paths}
+${panelSvg}${paths}
   </g>
 </svg>
 `;
@@ -2994,6 +3368,13 @@ function buildGUI() {
     fLook.add(params, 'mirror').name('左右反転（鏡）');
     fLook.add(view, 'projector').name('プロジェクターモード（P）').onChange(v => setView('projector', v));
     fLook.add(view, 'flipY').name('上下反転（V）').onChange(v => setView('flipY', v));
+    const fPanel = gui.addFolder('⑦ パネル（会場の線の板）');
+    fPanel.add(params, 'panels').name('パネルも描く');
+    fPanel.add(params, 'panelMinPct', 2, 40, 1).name('最小の大きさ（%）').onChange(() => { if (panel.built) panel.built.fill(0); });
+    fPanel.add(params, 'panelDark', 0.3, 0.9, 0.01).name('黒い線とみなす暗さ');
+    fPanel.add(params, 'panelThin', 0.03, 0.3, 0.01).name('描く線の細さの上限').onChange(() => { if (panel.built) panel.built.fill(0); });
+    fPanel.add(params, 'panelLook', 0.5, 1, 0.01).name('人の絵とみなす白さ');
+    fPanel.add(params, 'panelEpsPct', 0.2, 3, 0.1).name('直線化の強さ（%）').onChange(() => { if (panel.built) panel.built.fill(0); });
     fLook.add(params, 'fit', { '映像を全部表示（切らない）': 'contain', '画面いっぱい（上下が切れる）': 'cover' }).name('表示');
     fLook.add(params, 'zoom', 0.5, 2, 0.01).name('拡大');
 
